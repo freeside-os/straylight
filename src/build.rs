@@ -601,10 +601,11 @@ fn build_nspawn_command(
     cmd.arg("--setenv=STRAYLIGHT_PACKAGES_ROOT=/workspace/packages");
     cmd.arg("--setenv=STRAYLIGHT_BUILDER_ROOT=/workspace/build");
     cmd.arg("--setenv=STRAYLIGHT_BUILDER_OUTPUT_ROOT=/workspace/packages_output");
+    cmd.arg("--setenv=PEX_EMIT_WARNINGS=false");
 
-    // Spawn the fspack.py build --pkg command inside the container
-    cmd.arg("/usr/bin/python3")
-       .arg("/workspace/packages/fspack.py")
+    // Spawn the fstools build command inside the container
+    cmd.arg("/usr/bin/fstools")
+       .arg("pkg")
        .arg("build")
        .arg("--pkg")
        .arg(package_name)
@@ -635,10 +636,11 @@ fn build_group_nspawn_command(
     cmd.arg("--setenv=STRAYLIGHT_PACKAGES_ROOT=/workspace/packages");
     cmd.arg("--setenv=STRAYLIGHT_BUILDER_ROOT=/workspace/build");
     cmd.arg("--setenv=STRAYLIGHT_BUILDER_OUTPUT_ROOT=/workspace/packages_output");
+    cmd.arg("--setenv=PEX_EMIT_WARNINGS=false");
 
-    // Spawn the fspack.py build --group command inside the container
-    cmd.arg("/usr/bin/python3")
-       .arg("/workspace/packages/fspack.py")
+    // Spawn the fstools build --group command inside the container
+    cmd.arg("/usr/bin/fstools")
+       .arg("pkg")
        .arg("build")
        .arg("--group")
        .arg(group_name);
@@ -819,9 +821,9 @@ dependencies = [{}]
 
         assert!(args.contains(&"--register=no".to_string()));
 
-        // Check fspack call
-        assert!(args.contains(&"/usr/bin/python3".to_string()));
-        assert!(args.contains(&"/workspace/packages/fspack.py".to_string()));
+        // Check fstools call
+        assert!(args.contains(&"/usr/bin/fstools".to_string()));
+        assert!(args.contains(&"pkg".to_string()));
         assert!(args.contains(&"build".to_string()));
         assert!(args.contains(&"--pkg".to_string()));
         assert!(args.contains(&"test-pkg".to_string()));
@@ -879,9 +881,9 @@ dependencies = [{}]
 
         assert!(args.contains(&"--register=no".to_string()));
 
-        // Check fspack call
-        assert!(args.contains(&"/usr/bin/python3".to_string()));
-        assert!(args.contains(&"/workspace/packages/fspack.py".to_string()));
+        // Check fstools call
+        assert!(args.contains(&"/usr/bin/fstools".to_string()));
+        assert!(args.contains(&"pkg".to_string()));
         assert!(args.contains(&"build".to_string()));
         assert!(args.contains(&"--group".to_string()));
         assert!(args.contains(&"test-group".to_string()));
