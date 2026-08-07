@@ -320,12 +320,14 @@ fn extract_dependency(dep_name: &str, builder_output_root: &Path, sandbox_dir: &
     let status = Command::new("tar")
         .arg("-xzf")
         .arg(tarball)
+        .arg("--overwrite")
         .arg("--exclude=meta")
         .arg("--exclude=./meta")
         .arg("-C")
         .arg(sandbox_dir)
         .status()
         .map_err(|e| format!("Failed to run tar command: {}", e))?;
+
     if !status.success() {
         return Err(format!("Failed to extract dependency '{}' tarball", dep_name));
     }
@@ -354,6 +356,7 @@ pub fn build_package(package_name: &str, keep_sandbox: bool) -> Result<(), Strin
     let sandbox_tarball = builder_root.join("sandbox-root.tgz");
     let sandbox_dir = builder_root.join("sandbox");
 
+    let mut fresh_sandbox = false;
     if !sandbox_dir.exists() {
         if sandbox_tarball.exists() {
             println!("Sandbox directory not found. Extracting from {:?}...", sandbox_tarball);
@@ -370,6 +373,7 @@ pub fn build_package(package_name: &str, keep_sandbox: bool) -> Result<(), Strin
                 return Err(format!("Failed to extract sandbox tarball (exit code: {:?})", status.code()));
             }
             println!("Sandbox extracted successfully to {:?}", sandbox_dir);
+            fresh_sandbox = true;
         } else {
             return Err(format!(
                 "Builder sandbox not found. Expected sandbox at {:?} or tarball at {:?}.\n\
@@ -378,6 +382,33 @@ pub fn build_package(package_name: &str, keep_sandbox: bool) -> Result<(), Strin
             ));
         }
     }
+
+    // Always inject the current host-built fstools into the sandbox.
+    // The sandbox must never contain a stale fstools — it's a host-side tool
+    // that gets injected fresh before every nspawn build.
+    let host_fstools = builder_root.join("fstools");
+    let sandbox_fstools = sandbox_dir.join("usr/bin/fstools");
+    if host_fstools.exists() {
+        println!("  Injecting host fstools into sandbox...");
+        fs::copy(&host_fstools, &sandbox_fstools)
+            .map_err(|e| format!("Failed to inject fstools into sandbox: {}", e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&sandbox_fstools)
+                .map_err(|e| format!("Failed to read fstools metadata: {}", e))?
+                .permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&sandbox_fstools, perms)
+                .map_err(|e| format!("Failed to set fstools permissions: {}", e))?;
+        }
+    } else {
+        return Err(format!(
+            "Host fstools binary not found at {:?}. Run 'just fstools::build' first.",
+            host_fstools
+        ));
+    }
+
 
     // Ensure dynamic linker and libgcc_s.so.1 are present
     {
@@ -392,17 +423,29 @@ pub fn build_package(package_name: &str, keep_sandbox: bool) -> Result<(), Strin
 
         let libgcc_sandbox = sandbox_dir.join("usr/lib/libgcc_s.so.1");
         if !libgcc_sandbox.exists() {
+            // Ensure destination dir exists regardless of sandbox state
+            if let Some(parent) = libgcc_sandbox.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
             let local_libgcc = builder_root.join("libgcc_s.so.1");
             if local_libgcc.exists() {
                 std::fs::copy(&local_libgcc, &libgcc_sandbox)
                     .map_err(|e| format!("Failed to copy local libgcc_s.so.1 to sandbox: {}", e))?;
             } else {
-                for path in &["/usr/lib/libgcc_s.so.1", "/lib/libgcc_s.so.1", "/lib/x86_64-linux-gnu/libgcc_s.so.1"] {
-                    let p = std::path::Path::new(path);
-                    if p.exists() {
-                        std::fs::copy(p, &libgcc_sandbox)
+                let host_paths = [
+                    "/usr/lib/libgcc_s.so.1",
+                    "/usr/lib/x86_64-linux-gnu/libgcc_s.so.1",
+                    "/lib/libgcc_s.so.1",
+                    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+                ];
+                let found = host_paths.iter().find(|p| std::path::Path::new(p).exists());
+                match found {
+                    Some(src) => {
+                        std::fs::copy(src, &libgcc_sandbox)
                             .map_err(|e| format!("Failed to copy host libgcc_s.so.1 to sandbox: {}", e))?;
-                        break;
+                    }
+                    None => {
+                        println!("  Note: libgcc_s.so.1 not found on host, skipping (sandbox may already have it)");
                     }
                 }
             }
@@ -446,8 +489,18 @@ pub fn build_package(package_name: &str, keep_sandbox: bool) -> Result<(), Strin
             .map_err(|e| format!("Failed to create usr/sbin symlink: {}", e))?;
     }
 
+    // Evict stale PEX cache inside sandbox before build.
+    // The nspawn container sets PEX_ROOT=/tmp/pex_build, so that's where
+    // PEX stores unzipped venvs and installed wheels at runtime.
+    let pex_cache = sandbox_dir.join("tmp/pex_build");
+    if pex_cache.exists() {
+        println!("  Evicting stale PEX cache at {:?}", pex_cache);
+        let _ = fs::remove_dir_all(&pex_cache);
+    }
+
     // Delete any existing tarball for the target package in builder_output_root to force rebuild
     if builder_output_root.exists() {
+
         let prefix = format!("{}-", package_name);
         if let Ok(entries) = fs::read_dir(&builder_output_root) {
             for entry in entries.flatten() {
@@ -473,6 +526,11 @@ pub fn build_package(package_name: &str, keep_sandbox: bool) -> Result<(), Strin
     let status = cmd.status()
         .map_err(|e| format!("Failed to run systemd-nspawn command: {}", e))?;
 
+    if !keep_sandbox {
+        println!("=== [straylight] Cleaning up sandbox directory ===");
+        let _ = fs::remove_dir_all(&sandbox_dir);
+    }
+
     if !status.success() {
         return Err(format!(
             "Sandbox package build exited with non-zero status: {:?}",
@@ -481,6 +539,7 @@ pub fn build_package(package_name: &str, keep_sandbox: bool) -> Result<(), Strin
     }
 
     Ok(())
+
 }
 
 pub fn build_group(group_name: &str, keep_sandbox: bool) -> Result<(), String> {
@@ -503,6 +562,7 @@ pub fn build_group(group_name: &str, keep_sandbox: bool) -> Result<(), String> {
     let sandbox_tarball = builder_root.join("sandbox-root.tgz");
     let sandbox_dir = builder_root.join("sandbox");
 
+    let mut fresh_sandbox = false;
     if !sandbox_dir.exists() {
         if sandbox_tarball.exists() {
             println!("Sandbox directory not found. Extracting from {:?}...", sandbox_tarball);
@@ -519,6 +579,7 @@ pub fn build_group(group_name: &str, keep_sandbox: bool) -> Result<(), String> {
                 return Err(format!("Failed to extract sandbox tarball (exit code: {:?})", status.code()));
             }
             println!("Sandbox extracted successfully to {:?}", sandbox_dir);
+            fresh_sandbox = true;
         } else {
             return Err(format!(
                 "Builder sandbox not found. Expected sandbox at {:?} or tarball at {:?}.\n\
@@ -527,6 +588,42 @@ pub fn build_group(group_name: &str, keep_sandbox: bool) -> Result<(), String> {
             ));
         }
     }
+
+    // Evict stale PEX cache inside sandbox before build.
+    // The nspawn container sets PEX_ROOT=/tmp/pex_build, so that's where
+    // PEX stores unzipped venvs and installed wheels at runtime.
+    let pex_cache = sandbox_dir.join("tmp/pex_build");
+    if pex_cache.exists() {
+        println!("  Evicting stale PEX cache at {:?}", pex_cache);
+        let _ = fs::remove_dir_all(&pex_cache);
+    }
+
+    // Always inject the current host-built fstools into the sandbox.
+    // The sandbox must never contain a stale fstools — it's a host-side tool
+    // that gets injected fresh before every nspawn build.
+    let host_fstools = builder_root.join("fstools");
+    let sandbox_fstools = sandbox_dir.join("usr/bin/fstools");
+    if host_fstools.exists() {
+        println!("  Injecting host fstools into sandbox...");
+        fs::copy(&host_fstools, &sandbox_fstools)
+            .map_err(|e| format!("Failed to inject fstools into sandbox: {}", e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&sandbox_fstools)
+                .map_err(|e| format!("Failed to read fstools metadata: {}", e))?
+                .permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&sandbox_fstools, perms)
+                .map_err(|e| format!("Failed to set fstools permissions: {}", e))?;
+        }
+    } else {
+        return Err(format!(
+            "Host fstools binary not found at {:?}. Run 'just fstools::build' first.",
+            host_fstools
+        ));
+    }
+
 
     // Ensure dynamic linker and libgcc_s.so.1 are present (same as build_package)
     {
@@ -541,17 +638,29 @@ pub fn build_group(group_name: &str, keep_sandbox: bool) -> Result<(), String> {
 
         let libgcc_sandbox = sandbox_dir.join("usr/lib/libgcc_s.so.1");
         if !libgcc_sandbox.exists() {
+            // Ensure destination dir exists regardless of sandbox state
+            if let Some(parent) = libgcc_sandbox.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
             let local_libgcc = builder_root.join("libgcc_s.so.1");
             if local_libgcc.exists() {
                 std::fs::copy(&local_libgcc, &libgcc_sandbox)
                     .map_err(|e| format!("Failed to copy local libgcc_s.so.1 to sandbox: {}", e))?;
             } else {
-                for path in &["/usr/lib/libgcc_s.so.1", "/lib/libgcc_s.so.1", "/lib/x86_64-linux-gnu/libgcc_s.so.1"] {
-                    let p = std::path::Path::new(path);
-                    if p.exists() {
-                        std::fs::copy(p, &libgcc_sandbox)
+                let host_paths = [
+                    "/usr/lib/libgcc_s.so.1",
+                    "/usr/lib/x86_64-linux-gnu/libgcc_s.so.1",
+                    "/lib/libgcc_s.so.1",
+                    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+                ];
+                let found = host_paths.iter().find(|p| std::path::Path::new(p).exists());
+                match found {
+                    Some(src) => {
+                        std::fs::copy(src, &libgcc_sandbox)
                             .map_err(|e| format!("Failed to copy host libgcc_s.so.1 to sandbox: {}", e))?;
-                        break;
+                    }
+                    None => {
+                        println!("  Note: libgcc_s.so.1 not found on host, skipping (sandbox may already have it)");
                     }
                 }
             }
@@ -571,6 +680,11 @@ pub fn build_group(group_name: &str, keep_sandbox: bool) -> Result<(), String> {
     let status = cmd.status()
         .map_err(|e| format!("Failed to run systemd-nspawn command: {}", e))?;
 
+    if !keep_sandbox {
+        println!("=== [straylight] Cleaning up sandbox directory ===");
+        let _ = fs::remove_dir_all(&sandbox_dir);
+    }
+
     if !status.success() {
         return Err(format!(
             "Sandbox group build exited with non-zero status: {:?}",
@@ -579,6 +693,7 @@ pub fn build_group(group_name: &str, keep_sandbox: bool) -> Result<(), String> {
     }
 
     Ok(())
+
 }
 
 fn build_nspawn_command(
@@ -601,6 +716,7 @@ fn build_nspawn_command(
     cmd.arg("--setenv=STRAYLIGHT_PACKAGES_ROOT=/workspace/packages");
     cmd.arg("--setenv=STRAYLIGHT_BUILDER_ROOT=/workspace/build");
     cmd.arg("--setenv=STRAYLIGHT_BUILDER_OUTPUT_ROOT=/workspace/packages_output");
+    cmd.arg("--setenv=PEX_ROOT=/tmp/pex_build");
     cmd.arg("--setenv=PEX_EMIT_WARNINGS=false");
 
     // Spawn the fstools build command inside the container
@@ -636,6 +752,7 @@ fn build_group_nspawn_command(
     cmd.arg("--setenv=STRAYLIGHT_PACKAGES_ROOT=/workspace/packages");
     cmd.arg("--setenv=STRAYLIGHT_BUILDER_ROOT=/workspace/build");
     cmd.arg("--setenv=STRAYLIGHT_BUILDER_OUTPUT_ROOT=/workspace/packages_output");
+    cmd.arg("--setenv=PEX_ROOT=/tmp/pex_build");
     cmd.arg("--setenv=PEX_EMIT_WARNINGS=false");
 
     // Spawn the fstools build --group command inside the container
