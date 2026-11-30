@@ -33,6 +33,16 @@ fn main() {
                         std::process::exit(1);
                     }
                 }
+            } else if args.len() == 4 && args[2] == "--dependents" {
+                match build::build_dependents(&args[3], keep_sandbox) {
+                    Ok(_) => {
+                        println!("Dependents build completed successfully!");
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        std::process::exit(1);
+                    }
+                }
             } else {
                 print_usage();
                 std::process::exit(1);
@@ -58,5 +68,6 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  straylight build --pkg <package-name> [--keep-sandbox]");
     eprintln!("  straylight build --group <group-name> [--keep-sandbox]");
+    eprintln!("  straylight build --dependents <package-name> [--keep-sandbox]");
     eprintln!("  straylight install-pkg <path-to-pkg.tar.gz | name-version>");
 }
