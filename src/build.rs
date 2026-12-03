@@ -43,6 +43,17 @@ pub fn build_dependents(package_name: &str, keep_sandbox: bool) -> Result<(), St
     )
 }
 
+pub fn build_stale(keep_sandbox: bool) -> Result<(), String> {
+    let fstools_args = ["--stale"];
+    run_sandbox_build(
+        &fstools_args,
+        "stale packages",
+        "Sandbox stale build",
+        None,
+        keep_sandbox,
+    )
+}
+
 fn run_sandbox_build(
     fstools_args: &[&str],
     target_label: &str,

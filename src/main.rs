@@ -43,6 +43,16 @@ fn main() {
                         std::process::exit(1);
                     }
                 }
+            } else if args.len() == 3 && args[2] == "--stale" {
+                match build::build_stale(keep_sandbox) {
+                    Ok(_) => {
+                        println!("Stale packages build completed successfully!");
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        std::process::exit(1);
+                    }
+                }
             } else {
                 print_usage();
                 std::process::exit(1);
@@ -69,5 +79,6 @@ fn print_usage() {
     eprintln!("  straylight build --pkg <package-name> [--keep-sandbox]");
     eprintln!("  straylight build --group <group-name> [--keep-sandbox]");
     eprintln!("  straylight build --dependents <package-name> [--keep-sandbox]");
+    eprintln!("  straylight build --stale [--keep-sandbox]");
     eprintln!("  straylight install-pkg <path-to-pkg.tar.gz | name-version>");
 }
