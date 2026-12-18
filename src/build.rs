@@ -2,12 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-unsafe extern "C" {
-    fn geteuid() -> u32;
-}
-
 pub fn is_root() -> bool {
-    unsafe { geteuid() == 0 }
+    rustix::process::geteuid().is_root()
 }
 
 pub fn build_package(package_name: &str, keep_sandbox: bool) -> Result<(), String> {
@@ -76,7 +72,9 @@ fn run_sandbox_build(
 
     let builder_output_root = std::env::var("STRAYLIGHT_BUILDER_OUTPUT_ROOT")
         .map(PathBuf::from)
-        .map_err(|_| "STRAYLIGHT_BUILDER_OUTPUT_ROOT environment variable must be set".to_string())?;
+        .map_err(|_| {
+            "STRAYLIGHT_BUILDER_OUTPUT_ROOT environment variable must be set".to_string()
+        })?;
 
     // Phase 0.5: Resolve and Initialize Sandbox
     let sandbox_tarball = builder_root.join("sandbox-root.tgz");
@@ -84,9 +82,16 @@ fn run_sandbox_build(
 
     if !sandbox_dir.exists() {
         if sandbox_tarball.exists() {
-            println!("Sandbox directory not found. Extracting from {:?}...", sandbox_tarball);
-            fs::create_dir_all(&sandbox_dir)
-                .map_err(|e| format!("Failed to create sandbox directory {:?}: {}", sandbox_dir, e))?;
+            println!(
+                "Sandbox directory not found. Extracting from {:?}...",
+                sandbox_tarball
+            );
+            fs::create_dir_all(&sandbox_dir).map_err(|e| {
+                format!(
+                    "Failed to create sandbox directory {:?}: {}",
+                    sandbox_dir, e
+                )
+            })?;
             let status = Command::new("tar")
                 .arg("-xzf")
                 .arg(&sandbox_tarball)
@@ -95,7 +100,10 @@ fn run_sandbox_build(
                 .status()
                 .map_err(|e| format!("Failed to extract sandbox tarball: {}", e))?;
             if !status.success() {
-                return Err(format!("Failed to extract sandbox tarball (exit code: {:?})", status.code()));
+                return Err(format!(
+                    "Failed to extract sandbox tarball (exit code: {:?})",
+                    status.code()
+                ));
             }
             println!("Sandbox extracted successfully to {:?}", sandbox_dir);
         } else {
@@ -133,8 +141,7 @@ fn run_sandbox_build(
         ));
     }
 
-
-    // Ensure dynamic linker and libgcc_s.so.1 are present
+    // Ensure dynamic linker symlink is present inside sandbox
     {
         let lib_dir = sandbox_dir.join("lib");
         let ld_musl_src = sandbox_dir.join("usr/lib/ld-musl-x86_64.so.1");
@@ -144,73 +151,19 @@ fn run_sandbox_build(
             std::os::unix::fs::symlink("../usr/lib/ld-musl-x86_64.so.1", &ld_musl_dst)
                 .map_err(|e| format!("Failed to create ld-musl symlink inside sandbox: {}", e))?;
         }
-
-        let libgcc_sandbox = sandbox_dir.join("usr/lib/libgcc_s.so.1");
-        if !libgcc_sandbox.exists() {
-            // Ensure destination dir exists regardless of sandbox state
-            if let Some(parent) = libgcc_sandbox.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let local_libgcc = builder_root.join("libgcc_s.so.1");
-            if local_libgcc.exists() {
-                std::fs::copy(&local_libgcc, &libgcc_sandbox)
-                    .map_err(|e| format!("Failed to copy local libgcc_s.so.1 to sandbox: {}", e))?;
-            } else {
-                let host_paths = [
-                    "/usr/lib/libgcc_s.so.1",
-                    "/usr/lib/x86_64-linux-gnu/libgcc_s.so.1",
-                    "/lib/libgcc_s.so.1",
-                    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
-                ];
-                let found = host_paths.iter().find(|p| std::path::Path::new(p).exists());
-                match found {
-                    Some(src) => {
-                        std::fs::copy(src, &libgcc_sandbox)
-                            .map_err(|e| format!("Failed to copy host libgcc_s.so.1 to sandbox: {}", e))?;
-                    }
-                    None => {
-                        println!("  Note: libgcc_s.so.1 not found on host, skipping (sandbox may already have it)");
-                    }
-                }
-            }
-        }
-
-        // Also ensure find is present in the sandbox's usr/bin
-        let find_sandbox = sandbox_dir.join("usr/bin/find");
-        if !find_sandbox.exists() {
-            let local_find = builder_root.join("find");
-            if local_find.exists() {
-                std::fs::copy(&local_find, &find_sandbox)
-                    .map_err(|e| format!("Failed to copy local find to sandbox: {}", e))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if let Ok(meta) = std::fs::metadata(&find_sandbox) {
-                        let mut perms = meta.permissions();
-                        perms.set_mode(0o755);
-                        let _ = std::fs::set_permissions(&find_sandbox, perms);
-                    }
-                }
-            }
-        }
     }
 
-    // Enforce UsrMerge symlinks in the sandbox
-    let usr_sbin = sandbox_dir.join("usr/sbin");
-    if usr_sbin.exists() && !usr_sbin.is_symlink() {
-        println!("  Enforcing UsrMerge: Merging sandbox usr/sbin into usr/bin...");
-        let usr_bin = sandbox_dir.join("usr/bin");
-        for entry in fs::read_dir(&usr_sbin).map_err(|e| format!("Failed to read usr/sbin: {}", e))? {
-            let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
-            let dest = usr_bin.join(entry.file_name());
-            let _ = fs::remove_file(&dest); // overwrite if exists
-            fs::copy(entry.path(), &dest)
-                .map_err(|e| format!("Failed to copy file {:?} to {:?}: {}", entry.path(), dest, e))?;
-        }
-        fs::remove_dir_all(&usr_sbin).map_err(|e| format!("Failed to remove usr/sbin: {}", e))?;
-        #[cfg(unix)]
-        std::os::unix::fs::symlink("bin", &usr_sbin)
-            .map_err(|e| format!("Failed to create usr/sbin symlink: {}", e))?;
+    // Ensure scoped host build directories exist (never bind-mount top-level builder_root)
+    let meta_dir = builder_root.join("meta");
+    let logs_dir = builder_root.join("logs");
+    let workspace_dir = builder_root.join("workspace");
+    fs::create_dir_all(&meta_dir)
+        .map_err(|e| format!("Failed to create meta dir {:?}: {}", meta_dir, e))?;
+    fs::create_dir_all(&logs_dir)
+        .map_err(|e| format!("Failed to create logs dir {:?}: {}", logs_dir, e))?;
+    if keep_sandbox {
+        fs::create_dir_all(&workspace_dir)
+            .map_err(|e| format!("Failed to create workspace dir {:?}: {}", workspace_dir, e))?;
     }
 
     // Evict stale PEX cache inside sandbox before build.
@@ -223,16 +176,16 @@ fn run_sandbox_build(
     }
 
     // Delete any existing tarball for the target package in builder_output_root to force rebuild
-    if let Some(package_name) = force_rebuild_pkg {
-        if builder_output_root.exists() {
-            let prefix = format!("{}-", package_name);
-            if let Ok(entries) = fs::read_dir(&builder_output_root) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    let name_str = name.to_string_lossy();
-                    if name_str.starts_with(&prefix) && name_str.ends_with(".tar.gz") {
-                        let _ = fs::remove_file(entry.path());
-                    }
+    if let Some(package_name) = force_rebuild_pkg
+        && builder_output_root.exists()
+    {
+        let prefix = format!("{}-", package_name);
+        if let Ok(entries) = fs::read_dir(&builder_output_root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with(&prefix) && name_str.ends_with(".tar.gz") {
+                    let _ = fs::remove_file(entry.path());
                 }
             }
         }
@@ -248,7 +201,8 @@ fn run_sandbox_build(
     );
 
     println!("Spawning systemd-nspawn build for {}...", target_label);
-    let status = cmd.status()
+    let status = cmd
+        .status()
         .map_err(|e| format!("Failed to run systemd-nspawn command: {}", e))?;
 
     if !keep_sandbox {
@@ -267,6 +221,12 @@ fn run_sandbox_build(
     Ok(())
 }
 
+fn escape_bind_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace(':', "\\:")
+}
+
 fn build_fstools_nspawn_command(
     sandbox_dir: &Path,
     packages_dir: &Path,
@@ -276,12 +236,50 @@ fn build_fstools_nspawn_command(
     keep_sandbox: bool,
 ) -> Command {
     let mut cmd = Command::new("systemd-nspawn");
-    cmd.arg("-D").arg(sandbox_dir)
-       .arg("--bind").arg(format!("{}:/workspace/packages", packages_dir.to_string_lossy()))
-       .arg("--bind").arg(format!("{}:/workspace/build", builder_root.to_string_lossy()))
-       .arg("--bind").arg(format!("{}:/workspace/packages_output", builder_output_root.to_string_lossy()))
-       .arg("--as-pid2")
-       .arg("--register=no");
+    cmd.env_clear();
+    cmd.env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+    if let Ok(term) = std::env::var("TERM") {
+        cmd.env("TERM", term);
+    }
+
+    let meta_dir = builder_root.join("meta");
+    let logs_dir = builder_root.join("logs");
+    let workspace_dir = builder_root.join("workspace");
+
+    cmd.arg("-D")
+        .arg(sandbox_dir)
+        .arg("--bind-ro")
+        .arg(format!(
+            "{}:/workspace/packages",
+            escape_bind_path(packages_dir)
+        ))
+        .arg("--bind")
+        .arg(format!(
+            "{}:/workspace/build/meta",
+            escape_bind_path(&meta_dir)
+        ))
+        .arg("--bind")
+        .arg(format!(
+            "{}:/workspace/build/logs",
+            escape_bind_path(&logs_dir)
+        ));
+
+    if keep_sandbox {
+        cmd.arg("--bind").arg(format!(
+            "{}:/workspace/build/workspace",
+            escape_bind_path(&workspace_dir)
+        ));
+    } else {
+        cmd.arg("--tmpfs=/workspace/build/workspace");
+    }
+
+    cmd.arg("--bind")
+        .arg(format!(
+            "{}:/workspace/packages_output",
+            escape_bind_path(builder_output_root)
+        ))
+        .arg("--as-pid2")
+        .arg("--register=no");
 
     // Pass environment variables into the container using --setenv
     cmd.arg("--setenv=STRAYLIGHT_PACKAGES_ROOT=/workspace/packages");
@@ -291,9 +289,7 @@ fn build_fstools_nspawn_command(
     cmd.arg("--setenv=PEX_EMIT_WARNINGS=false");
 
     // Spawn the fstools build command inside the container
-    cmd.arg("/usr/bin/fstools")
-       .arg("pkg")
-       .arg("build");
+    cmd.arg("/usr/bin/fstools").arg("pkg").arg("build");
     for arg in fstools_args {
         cmd.arg(arg);
     }
@@ -303,7 +299,7 @@ fn build_fstools_nspawn_command(
     cmd
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn build_nspawn_command(
     sandbox_dir: &Path,
     packages_dir: &Path,
@@ -322,7 +318,7 @@ fn build_nspawn_command(
     )
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn build_group_nspawn_command(
     sandbox_dir: &Path,
     packages_dir: &Path,
@@ -341,7 +337,7 @@ fn build_group_nspawn_command(
     )
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn build_dependents_nspawn_command(
     sandbox_dir: &Path,
     packages_dir: &Path,
@@ -383,7 +379,8 @@ mod tests {
 
         assert_eq!(cmd.get_program(), "systemd-nspawn");
 
-        let args: Vec<String> = cmd.get_args()
+        let args: Vec<String> = cmd
+            .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
 
@@ -392,10 +389,13 @@ mod tests {
         let d_idx = args.iter().position(|r| r == "-D").unwrap();
         assert_eq!(args[d_idx + 1], "/tmp/sandbox");
 
-        // Check binds
-        assert!(args.contains(&"--bind".to_string()));
+        // Check binds: recipes read-only, scoped build sub-mounts, tmpfs workspace when !keep_sandbox
+        assert!(args.contains(&"--bind-ro".to_string()));
         assert!(args.contains(&"/tmp/packages:/workspace/packages".to_string()));
-        assert!(args.contains(&"/tmp/build:/workspace/build".to_string()));
+        assert!(args.contains(&"/tmp/build/meta:/workspace/build/meta".to_string()));
+        assert!(args.contains(&"/tmp/build/logs:/workspace/build/logs".to_string()));
+        assert!(args.contains(&"--tmpfs=/workspace/build/workspace".to_string()));
+        assert!(!args.contains(&"/tmp/build:/workspace/build".to_string()));
         assert!(args.contains(&"/tmp/packages_output:/workspace/packages_output".to_string()));
 
         assert!(args.contains(&"--register=no".to_string()));
@@ -418,7 +418,8 @@ mod tests {
             package_name,
             true,
         );
-        let args_keep: Vec<String> = cmd_keep.get_args()
+        let args_keep: Vec<String> = cmd_keep
+            .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         assert!(args_keep.contains(&"--keep-sandbox".to_string()));
@@ -443,7 +444,8 @@ mod tests {
 
         assert_eq!(cmd.get_program(), "systemd-nspawn");
 
-        let args: Vec<String> = cmd.get_args()
+        let args: Vec<String> = cmd
+            .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
 
@@ -452,10 +454,13 @@ mod tests {
         let d_idx = args.iter().position(|r| r == "-D").unwrap();
         assert_eq!(args[d_idx + 1], "/tmp/sandbox");
 
-        // Check binds
-        assert!(args.contains(&"--bind".to_string()));
+        // Check binds: recipes read-only, scoped build sub-mounts, tmpfs workspace when !keep_sandbox
+        assert!(args.contains(&"--bind-ro".to_string()));
         assert!(args.contains(&"/tmp/packages:/workspace/packages".to_string()));
-        assert!(args.contains(&"/tmp/build:/workspace/build".to_string()));
+        assert!(args.contains(&"/tmp/build/meta:/workspace/build/meta".to_string()));
+        assert!(args.contains(&"/tmp/build/logs:/workspace/build/logs".to_string()));
+        assert!(args.contains(&"--tmpfs=/workspace/build/workspace".to_string()));
+        assert!(!args.contains(&"/tmp/build:/workspace/build".to_string()));
         assert!(args.contains(&"/tmp/packages_output:/workspace/packages_output".to_string()));
 
         assert!(args.contains(&"--register=no".to_string()));
@@ -477,7 +482,8 @@ mod tests {
             group_name,
             true,
         );
-        let args_keep: Vec<String> = cmd_keep.get_args()
+        let args_keep: Vec<String> = cmd_keep
+            .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         assert!(args_keep.contains(&"--keep-sandbox".to_string()));
@@ -502,7 +508,8 @@ mod tests {
 
         assert_eq!(cmd.get_program(), "systemd-nspawn");
 
-        let args: Vec<String> = cmd.get_args()
+        let args: Vec<String> = cmd
+            .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
 
@@ -521,10 +528,10 @@ mod tests {
             package_name,
             true,
         );
-        let args_keep: Vec<String> = cmd_keep.get_args()
+        let args_keep: Vec<String> = cmd_keep
+            .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         assert!(args_keep.contains(&"--keep-sandbox".to_string()));
     }
 }
-

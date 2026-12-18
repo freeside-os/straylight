@@ -1,0 +1,13 @@
+[Unit]
+Description=Straylight Boot-Time Crash Recovery
+ConditionPathExists=/var/lib/freeside/sync-state.toml
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/straylightd --recover-oneshot
+
+[Install]
+WantedBy=multi-user.target

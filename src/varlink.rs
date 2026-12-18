@@ -1,0 +1,552 @@
+use rustix::net::{
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::io::{BufRead, BufReader, IoSlice, IoSliceMut, Read, Write};
+use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+
+pub const DEFAULT_SOCKET_PATH: &str = "/run/straylightd.sock";
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const INTERFACE_NAME: &str = "org.freeside.straylight";
+pub const MAX_VARLINK_FRAME_BYTES: usize = 64 * 1024;
+
+pub const INTERFACE_DESCRIPTION: &str = include_str!("../varlink/org.freeside.straylight.varlink");
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct VarlinkRequest {
+    pub method: String,
+    #[serde(default)]
+    pub parameters: serde_json::Value,
+    #[serde(default)]
+    pub more: bool,
+    #[serde(default)]
+    pub oneway: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct VarlinkReply {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continues: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct HelloInfo {
+    pub server_version: String,
+    pub protocol_version: u32,
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ProgressEvent {
+    pub phase: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct SyncResult {
+    pub changed: bool,
+    pub generation: Option<String>,
+    pub tree: String,
+    pub installed: Vec<String>,
+    pub removed: Vec<String>,
+    pub updated: Vec<String>,
+    pub uki_updated: bool,
+    pub reboot_required: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct StatusResult {
+    pub active_subvolume: String,
+    pub active_tree: String,
+    pub active_profile: String,
+    pub desired_profile: String,
+    pub pinned_tree: Option<String>,
+    pub desired_apps: Vec<String>,
+    pub drift_detected: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct PruneResult {
+    pub removed_generations: Vec<String>,
+    pub freed_bytes: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct LocalImportResult {
+    pub pkg_name: String,
+    pub version: String,
+    pub sha256: String,
+    pub cached_path: String,
+}
+
+pub fn send_fd(stream: &UnixStream, fd: BorrowedFd<'_>) -> Result<(), String> {
+    let fds = [fd];
+    let mut cmsg_space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut anc = SendAncillaryBuffer::new(&mut cmsg_space);
+    if !anc.push(SendAncillaryMessage::ScmRights(&fds)) {
+        return Err("Failed to encode SCM_RIGHTS ancillary buffer".to_string());
+    }
+    let marker = *b"F";
+    let iov = [IoSlice::new(&marker)];
+    sendmsg(stream, &iov, &mut anc, SendFlags::empty())
+        .map_err(|e| format!("sendmsg(SCM_RIGHTS) failed: {}", e))?;
+    Ok(())
+}
+
+pub fn recv_fd(stream: &UnixStream) -> Result<OwnedFd, String> {
+    let mut marker = [0u8; 1];
+    let mut iov = [IoSliceMut::new(&mut marker)];
+    let mut cmsg_space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut anc = RecvAncillaryBuffer::new(&mut cmsg_space);
+    let res = recvmsg(stream, &mut iov, &mut anc, RecvFlags::CMSG_CLOEXEC)
+        .map_err(|e| format!("recvmsg(SCM_RIGHTS) failed: {}", e))?;
+    if res.bytes == 0 {
+        return Err("Peer closed socket before sending file descriptor".to_string());
+    }
+    for msg in anc.drain() {
+        if let RecvAncillaryMessage::ScmRights(mut iter) = msg
+            && let Some(fd) = iter.next()
+        {
+            return Ok(fd);
+        }
+    }
+    Err("No file descriptor received in SCM_RIGHTS ancillary data".to_string())
+}
+
+pub fn write_message<T: Serialize>(stream: &mut UnixStream, msg: &T) -> Result<(), String> {
+    let mut bytes = serde_json::to_vec(msg)
+        .map_err(|e| format!("Failed to serialize Varlink message: {}", e))?;
+    bytes.push(0);
+    stream
+        .write_all(&bytes)
+        .map_err(|e| format!("Failed to write Varlink message: {}", e))?;
+    stream
+        .flush()
+        .map_err(|e| format!("Failed to flush Varlink stream: {}", e))?;
+    Ok(())
+}
+
+pub fn read_message<R: BufRead, T: DeserializeOwned>(reader: &mut R) -> Result<Option<T>, String> {
+    let mut buf = Vec::new();
+    let n = reader
+        .by_ref()
+        .take((MAX_VARLINK_FRAME_BYTES + 1) as u64)
+        .read_until(0, &mut buf)
+        .map_err(|e| format!("Failed to read Varlink message: {}", e))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > MAX_VARLINK_FRAME_BYTES {
+        return Err(format!(
+            "Varlink frame exceeded maximum size of {} bytes",
+            MAX_VARLINK_FRAME_BYTES
+        ));
+    }
+    if buf.last() == Some(&0) {
+        buf.pop();
+    }
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    let parsed =
+        serde_json::from_slice(&buf).map_err(|e| format!("Failed to parse Varlink JSON: {}", e))?;
+    Ok(Some(parsed))
+}
+
+pub fn error_reply(error_name: &str, message: &str) -> VarlinkReply {
+    VarlinkReply {
+        parameters: Some(serde_json::json!({ "message": message })),
+        continues: None,
+        error: Some(error_name.to_string()),
+    }
+}
+
+pub fn ok_reply(params: serde_json::Value, continues: bool) -> VarlinkReply {
+    VarlinkReply {
+        parameters: Some(params),
+        continues: if continues { Some(true) } else { None },
+        error: None,
+    }
+}
+
+pub struct VarlinkClient {
+    stream: UnixStream,
+    reader: BufReader<UnixStream>,
+}
+
+impl VarlinkClient {
+    pub fn connect(socket_path: &Path) -> Result<Self, String> {
+        let stream = UnixStream::connect(socket_path).map_err(|e| {
+            format!(
+                "Failed to connect to straylightd at {} ({}). Is straylightd.socket active?",
+                socket_path.display(),
+                e
+            )
+        })?;
+        let reader_stream = stream
+            .try_clone()
+            .map_err(|e| format!("Failed to clone Varlink stream: {}", e))?;
+        let mut client = Self {
+            stream,
+            reader: BufReader::new(reader_stream),
+        };
+        client.hello("straylight", env!("CARGO_PKG_VERSION"))?;
+        Ok(client)
+    }
+
+    fn call_raw(
+        &mut self,
+        method: &str,
+        parameters: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let req = VarlinkRequest {
+            method: method.to_string(),
+            parameters,
+            more: false,
+            oneway: false,
+        };
+        write_message(&mut self.stream, &req)?;
+
+        let reply: VarlinkReply = read_message(&mut self.reader)?
+            .ok_or_else(|| "Connection closed by straylightd".to_string())?;
+        if let Some(err) = reply.error {
+            let msg = reply
+                .parameters
+                .as_ref()
+                .and_then(|p| p.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(&err);
+            return Err(format!("{}: {}", err, msg));
+        }
+        Ok(reply.parameters.unwrap_or(serde_json::Value::Null))
+    }
+
+    pub fn hello(&mut self, client_name: &str, client_version: &str) -> Result<HelloInfo, String> {
+        let val = self.call_raw(
+            "org.freeside.straylight.Hello",
+            serde_json::json!({
+                "client_name": client_name,
+                "client_version": client_version,
+                "protocol_version": PROTOCOL_VERSION,
+            }),
+        )?;
+        let info_val = val.get("info").cloned().unwrap_or(val);
+        serde_json::from_value(info_val).map_err(|e| format!("Invalid HelloInfo: {}", e))
+    }
+
+    pub fn status(&mut self) -> Result<StatusResult, String> {
+        let val = self.call_raw("org.freeside.straylight.Status", serde_json::json!({}))?;
+        let status_val = val.get("status").cloned().unwrap_or(val);
+        serde_json::from_value(status_val).map_err(|e| format!("Invalid StatusResult: {}", e))
+    }
+
+    pub fn add_packages(&mut self, packages: &[String]) -> Result<Vec<String>, String> {
+        let val = self.call_raw(
+            "org.freeside.straylight.AddPackages",
+            serde_json::json!({ "packages": packages }),
+        )?;
+        let apps_val = val.get("apps").cloned().unwrap_or(serde_json::json!([]));
+        serde_json::from_value(apps_val).map_err(|e| format!("Invalid apps list: {}", e))
+    }
+
+    pub fn remove_packages(&mut self, packages: &[String]) -> Result<Vec<String>, String> {
+        let val = self.call_raw(
+            "org.freeside.straylight.RemovePackages",
+            serde_json::json!({ "packages": packages }),
+        )?;
+        let apps_val = val.get("apps").cloned().unwrap_or(serde_json::json!([]));
+        serde_json::from_value(apps_val).map_err(|e| format!("Invalid apps list: {}", e))
+    }
+
+    pub fn sync<F: FnMut(ProgressEvent)>(
+        &mut self,
+        dry_run: bool,
+        on_progress: F,
+    ) -> Result<SyncResult, String> {
+        self.sync_with_changes(dry_run, &[], &[], on_progress)
+    }
+
+    pub fn sync_with_changes<F: FnMut(ProgressEvent)>(
+        &mut self,
+        dry_run: bool,
+        add_packages: &[String],
+        remove_packages: &[String],
+        mut on_progress: F,
+    ) -> Result<SyncResult, String> {
+        let req = VarlinkRequest {
+            method: "org.freeside.straylight.Sync".to_string(),
+            parameters: serde_json::json!({
+                "dry_run": dry_run,
+                "add_packages": add_packages,
+                "remove_packages": remove_packages,
+            }),
+            more: true,
+            oneway: false,
+        };
+        write_message(&mut self.stream, &req)?;
+
+        loop {
+            let reply: VarlinkReply = read_message(&mut self.reader)?
+                .ok_or_else(|| "Connection closed by straylightd during Sync".to_string())?;
+            if let Some(err) = reply.error {
+                let msg = reply
+                    .parameters
+                    .as_ref()
+                    .and_then(|p| p.get("message"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&err);
+                return Err(format!("{}: {}", err, msg));
+            }
+            let params = reply.parameters.unwrap_or(serde_json::Value::Null);
+            if let Some(ev_val) = params.get("event").filter(|v| !v.is_null())
+                && let Ok(ev) = serde_json::from_value::<ProgressEvent>(ev_val.clone())
+            {
+                on_progress(ev);
+            }
+            if reply.continues != Some(true) {
+                let res_val = params.get("result").cloned().unwrap_or(params);
+                return serde_json::from_value(res_val)
+                    .map_err(|e| format!("Invalid SyncResult: {}", e));
+            }
+        }
+    }
+
+    pub fn prune(&mut self, keep: u64, recover_only: bool) -> Result<PruneResult, String> {
+        let val = self.call_raw(
+            "org.freeside.straylight.Prune",
+            serde_json::json!({ "keep": keep, "recover_only": recover_only }),
+        )?;
+        serde_json::from_value(val).map_err(|e| format!("Invalid PruneResult: {}", e))
+    }
+
+    pub fn import_local_package(
+        &mut self,
+        filename: &str,
+        fd: BorrowedFd<'_>,
+    ) -> Result<LocalImportResult, String> {
+        let req = VarlinkRequest {
+            method: "org.freeside.straylight.ImportLocalPackage".to_string(),
+            parameters: serde_json::json!({ "filename": filename }),
+            more: true,
+            oneway: false,
+        };
+        write_message(&mut self.stream, &req)?;
+
+        // Wait for daemon authorization + ready-for-fd signal
+        let ready_reply: VarlinkReply = read_message(&mut self.reader)?.ok_or_else(|| {
+            "Connection closed by straylightd during ImportLocalPackage".to_string()
+        })?;
+        if let Some(err) = ready_reply.error {
+            let msg = ready_reply
+                .parameters
+                .as_ref()
+                .and_then(|p| p.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(&err);
+            return Err(format!("{}: {}", err, msg));
+        }
+
+        send_fd(&self.stream, fd)?;
+
+        let final_reply: VarlinkReply = read_message(&mut self.reader)?
+            .ok_or_else(|| "Connection closed by straylightd after FD transfer".to_string())?;
+        if let Some(err) = final_reply.error {
+            let msg = final_reply
+                .parameters
+                .as_ref()
+                .and_then(|p| p.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(&err);
+            return Err(format!("{}: {}", err, msg));
+        }
+        let params = final_reply.parameters.unwrap_or(serde_json::Value::Null);
+        let imp_val = params.get("imported").cloned().unwrap_or(params);
+        serde_json::from_value(imp_val).map_err(|e| format!("Invalid LocalImportResult: {}", e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn test_varlink_framing_roundtrip_over_unix_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("test.sock");
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let reader_stream = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(&reader_stream);
+            // Hello
+            let req1: VarlinkRequest = read_message(&mut reader).unwrap().unwrap();
+            assert_eq!(req1.method, "org.freeside.straylight.Hello");
+            let info = HelloInfo {
+                server_version: "0.1.0".to_string(),
+                protocol_version: PROTOCOL_VERSION,
+                capabilities: vec!["sync".to_string()],
+            };
+            write_message(
+                &mut stream,
+                &ok_reply(serde_json::json!({ "info": info }), false),
+            )
+            .unwrap();
+
+            // Streaming Sync
+            let req2: VarlinkRequest = read_message(&mut reader).unwrap().unwrap();
+            assert_eq!(req2.method, "org.freeside.straylight.Sync");
+            assert!(req2.more);
+            write_message(
+                &mut stream,
+                &ok_reply(
+                    serde_json::json!({
+                        "event": ProgressEvent {
+                            phase: "fetch".to_string(),
+                            message: "checking channel".to_string(),
+                            current: Some(1),
+                            total: Some(2),
+                        }
+                    }),
+                    true,
+                ),
+            )
+            .unwrap();
+            write_message(
+                &mut stream,
+                &ok_reply(
+                    serde_json::json!({
+                        "result": SyncResult {
+                            changed: true,
+                            generation: Some("@rootfs_1_abcd1234".to_string()),
+                            tree: "abcd1234".to_string(),
+                            installed: vec!["kitty".to_string()],
+                            removed: vec![],
+                            updated: vec![],
+                            uki_updated: false,
+                            reboot_required: true,
+                        }
+                    }),
+                    false,
+                ),
+            )
+            .unwrap();
+        });
+
+        let mut client = VarlinkClient::connect(&sock_path).unwrap();
+        let mut events = Vec::new();
+        let res = client.sync(false, |ev| events.push(ev)).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].phase, "fetch");
+        assert!(res.changed);
+        assert_eq!(res.generation.as_deref(), Some("@rootfs_1_abcd1234"));
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_interface_description_declares_methods_and_errors() {
+        assert!(INTERFACE_DESCRIPTION.contains("interface org.freeside.straylight"));
+        for method in [
+            "method Hello(",
+            "method Status(",
+            "method AddPackages(",
+            "method RemovePackages(",
+            "method Sync(",
+            "method Prune(",
+        ] {
+            assert!(
+                INTERFACE_DESCRIPTION.contains(method),
+                "missing method {}",
+                method
+            );
+        }
+        for err in [
+            "error IncompatibleProtocol",
+            "error Unauthorized",
+            "error SyncInProgress",
+            "error NetworkError",
+            "error IntegrityError",
+            "error TransactionFailed",
+        ] {
+            assert!(INTERFACE_DESCRIPTION.contains(err), "missing error {}", err);
+        }
+    }
+
+    #[test]
+    fn test_read_message_rejects_oversized_frame() {
+        let (mut writer, reader_sock) = UnixStream::pair().unwrap();
+        let oversized = vec![b'a'; MAX_VARLINK_FRAME_BYTES + 128];
+        writer.write_all(&oversized).unwrap();
+        writer.write_all(&[0]).unwrap();
+        drop(writer);
+
+        let mut reader = BufReader::new(&reader_sock);
+        let err = read_message::<_, VarlinkRequest>(&mut reader).unwrap_err();
+        assert!(err.contains("exceeded maximum size"));
+    }
+
+    #[test]
+    fn test_persistent_bufreader_preserves_coalesced_frames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("coalesce.sock");
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let reader_stream = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(&reader_stream);
+
+            let _hello: VarlinkRequest = read_message(&mut reader).unwrap().unwrap();
+            let info = HelloInfo {
+                server_version: "1.0.0".to_string(),
+                protocol_version: PROTOCOL_VERSION,
+                capabilities: vec![],
+            };
+            // Coalesce Hello reply + next Status reply into a single write_all
+            let mut frame1 =
+                serde_json::to_vec(&ok_reply(serde_json::json!({ "info": info }), false)).unwrap();
+            frame1.push(0);
+            let mut frame2 = serde_json::to_vec(&ok_reply(
+                serde_json::json!({
+                    "status": StatusResult {
+                        active_subvolume: "@rootfs_gen0".to_string(),
+                        active_tree: "t0".to_string(),
+                        active_profile: "core".to_string(),
+                        desired_profile: "core".to_string(),
+                        pinned_tree: None,
+                        desired_apps: vec![],
+                        drift_detected: false,
+                    }
+                }),
+                false,
+            ))
+            .unwrap();
+            frame2.push(0);
+            use std::io::Write;
+            stream.write_all(&frame1).unwrap();
+            stream.flush().unwrap();
+
+            let _status_req: VarlinkRequest = read_message(&mut reader).unwrap().unwrap();
+            stream.write_all(&frame2).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let mut client = VarlinkClient::connect(&sock_path).unwrap();
+        let st = client.status().unwrap();
+        assert_eq!(st.active_subvolume, "@rootfs_gen0");
+        handle.join().unwrap();
+    }
+}

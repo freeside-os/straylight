@@ -1,0 +1,18 @@
+[Unit]
+Description=Straylight Package & Generation Daemon
+Requires=straylightd.socket
+After=polkit.service
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/straylightd
+RuntimeDirectory=straylight
+RuntimeDirectoryMode=0700
+StandardOutput=journal
+StandardError=journal
+UMask=0077
+PrivateTmp=yes
+PrivateMounts=yes
+ProtectHome=yes
+MemoryMax=512M
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

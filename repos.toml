@@ -1,0 +1,3 @@
+[default]
+channel = "stable"
+url = "https://repo.freeside.os/stable"

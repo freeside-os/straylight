@@ -1,0 +1,10 @@
+[Unit]
+Description=Straylight Package & Generation Daemon Socket
+Documentation=https://freeside-os.github.io
+
+[Socket]
+ListenStream=/run/straylightd.sock
+SocketMode=0666
+
+[Install]
+WantedBy=sockets.target

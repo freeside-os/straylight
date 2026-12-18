@@ -1,0 +1,58 @@
+# Freeside OS package and system generation manager
+interface org.freeside.straylight
+
+type HelloInfo (
+    server_version: string,
+    protocol_version: int,
+    capabilities: []string
+)
+
+type ProgressEvent (
+    phase: string,
+    message: string,
+    current: ?int,
+    total: ?int
+)
+
+type SyncResult (
+    changed: bool,
+    generation: ?string,
+    tree: string,
+    installed: []string,
+    removed: []string,
+    updated: []string,
+    uki_updated: bool,
+    reboot_required: bool
+)
+
+type StatusResult (
+    active_subvolume: string,
+    active_tree: string,
+    active_profile: string,
+    desired_profile: string,
+    pinned_tree: ?string,
+    desired_apps: []string,
+    drift_detected: bool
+)
+
+type LocalImportResult (
+    pkg_name: string,
+    version: string,
+    sha256: string,
+    cached_path: string
+)
+
+method Hello(client_name: string, client_version: string, protocol_version: int) -> (info: HelloInfo)
+method Status() -> (status: StatusResult)
+method AddPackages(packages: []string) -> (apps: []string)
+method RemovePackages(packages: []string) -> (apps: []string)
+method Sync(dry_run: ?bool, add_packages: ?[]string, remove_packages: ?[]string) -> (event: ?ProgressEvent, result: ?SyncResult)
+method Prune(keep: ?int, recover_only: ?bool) -> (removed_generations: []string, freed_bytes: int)
+method ImportLocalPackage(filename: string) -> (imported: LocalImportResult)
+
+error IncompatibleProtocol (message: string)
+error Unauthorized (message: string)
+error SyncInProgress (message: string)
+error NetworkError (message: string)
+error IntegrityError (message: string)
+error TransactionFailed (message: string)

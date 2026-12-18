@@ -1,63 +1,50 @@
-# Straylight - Freeside OS Package Engine & CLI
+# Straylight — Freeside OS Package Engine & Generation Daemon
 
-`straylight` is the core package manager and system synchronization daemon for Freeside OS. Written in Rust, it manages declarative packages, coordinates isolated builds, and syncs host system states transactionally.
+`straylight` is the core package manager and atomic system-generation orchestrator for Freeside OS, written in Rust.
 
 ## Architecture
 
-Straylight is split into two distinct execution domains:
+Straylight is split into two binaries sharing a common library (`src/lib.rs`):
 
-1.  **Lightweight User-Space CLI (`straylight`)**:
-    An unprivileged command-line front-end used by operators to trigger builds, configure packages, and initiate system syncs.
-2.  **Privileged Back-End Daemon (`straylightd`)**:
-    An on-demand system daemon activated via a systemd socket (`/run/straylightd.sock`). It performs privileged filesystem mutations (such as overlayfs resets, Btrfs subvolume swaps, and system updates).
-
-## Key Features
-
-*   **Isolated Sandboxed Compilation**: Builds packages inside disposable `systemd-nspawn` compiler containers.
-*   **Declarative Synchronization**: Reconciles the active operating system boot layers with your desired state configured in `/etc/freeside/packages.toml`.
-*   **State Reset & Diffing**: Provides instant reset-to-default capabilities via OverlayFS configuration cleanup, as well as diff tools for tracked packages.
-*   **Transactional Updates**: Leverages Btrfs subvolumes and casync chunks for zero-downtime, atomized package deployment.
+1. **User-Space CLI (`straylight`):** Built with `clap`, `console`, and `indicatif`. Handles local developer package workflows (`straylight pkg build`, `straylight pkg install`) and forwards all system-level commands over Varlink to `straylightd`.
+2. **Privileged System Daemon (`straylightd`):** Socket-activated on demand via `systemd` (`straylightd.socket` → `/run/straylightd.sock`), exiting cleanly after a configurable idle timeout (`STRAYLIGHTD_IDLE_TIMEOUT_SECS`, default `60`s).
+   * **Varlink IPC (`org.freeside.straylight`):** Canonical IDL at [varlink/org.freeside.straylight.varlink](varlink/org.freeside.straylight.varlink) supporting `org.varlink.service.GetInfo` / `GetInterfaceDescription`, `Hello` handshake, and streaming `ProgressEvent` replies.
+   * **Authorization:** Inspects peer `(pid, uid, gid)` via `SO_PEERCRED`. Root callers (`uid == 0`) fast-path without D-Bus; non-root callers are authorized per-action via `polkitd` over system D-Bus (`auth_admin_keep`).
+   * **Atomic Btrfs Generations & Recovery:** Performs 3-way Merkle reconciliation across `/etc/freeside/packages.toml` (desired state), `/usr/lib/freeside/tree.toml` (installed state), and upstream `channel.toml` / `trees/<hash>.toml`. Stages `@rootfs.next` under `subvolid=5` with an RAII `BtrfsPoolGuard`, tracks Pacman-style ownership in `/usr/lib/freeside/db/<pkg>.files`, stages versioned UKIs on `/boot/EFI/Linux/`, and uses `/var/lib/freeside/sync-state.toml` + `straylight-recover.service` for power-loss recovery.
 
 ## CLI Command Usage
 
-### 1. Build and Package
-Compile a package target locally:
+### System Generation & Package Management (via `straylightd`)
 ```bash
-straylight build ./packages/<package-name>
+straylight status                        # Show active @rootfs_* generation, tree, and drift
+straylight add <pkg...>                  # Add package(s) to /etc/freeside/packages.toml
+straylight remove <pkg...>               # Remove package(s) from /etc/freeside/packages.toml
+straylight sync [--dry-run]              # Reconcile desired state with upstream repo tree
+straylight install <pkg...>              # Shorthand for add + sync
+straylight uninstall <pkg...>            # Shorthand for remove + sync
+straylight prune [--keep N]              # Clean interrupted state & old generations (default keep=3)
 ```
 
-Pack compiled outputs into a compressed tarball:
+### Local Developer Packaging (`straylight pkg`)
 ```bash
-straylight package ./packages/<package-name> --out ./artifacts/<package-name>.tar.gz
+straylight pkg build --pkg <name>        # Build package in isolated systemd-nspawn sandbox
+straylight pkg build --group <group>     # Build all packages in a group
+straylight pkg build --stale             # Rebuild stale packages
+straylight pkg install <tarball|name-ver> # Single-pass differential install into STRAYLIGHT_RW_SYSTEM_ROOT
 ```
 
-### 2. Distribute and Release
-Populate chunk indices and distribute the package:
-```bash
-straylight distribute ./artifacts/<package-name>.tar.gz
-```
+## Systemd Units & Polkit Policy
+* `systemd/straylightd.socket` — Socket activation listener at `/run/straylightd.sock` (`0666`)
+* `systemd/straylightd.service` — On-demand daemon (`/usr/libexec/straylightd`)
+* `systemd/straylight-recover.service` — Boot-time crash recovery (`ConditionPathExists=/var/lib/freeside/sync-state.toml`)
+* `polkit/org.freeside.straylight.policy` — Polkit actions `org.freeside.straylight.sync` & `org.freeside.straylight.manage-packages`
+* `repos.toml` — Default upstream repository config (`/usr/lib/freeside/repos.toml`)
 
-Combine build, package, and index publication into a single action:
-```bash
-straylight release ./packages/<package-name>
-```
+## Build & Test
 
-### 3. Maintain and Synchronize
-Synchronize the running system configuration with `/etc/freeside/packages.toml`:
 ```bash
-straylight sync
+cd straylight
+cargo test -- --test-threads=1
+cargo build --release --bins
 ```
-
-Diff or reset package configurations to factory defaults:
-```bash
-straylight diff <package-name>
-straylight reset <package-name>
-```
-
-## Compilation
-
-Build the Rust codebase using Cargo:
-```bash
-cargo build --release
-```
-The compiled binary will be located at `target/release/straylight`.
+Compiled binaries are located at `target/release/straylight` and `target/release/straylightd`.
