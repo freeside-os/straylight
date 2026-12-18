@@ -72,9 +72,6 @@ enum Commands {
         #[command(subcommand)]
         command: PkgCommands,
     },
-    /// Legacy alias for `straylight pkg build`
-    #[command(hide = true)]
-    Build(BuildArgs),
     /// Legacy alias for `straylight pkg install`
     #[command(name = "install-pkg", hide = true)]
     InstallPkg {
@@ -342,36 +339,21 @@ fn execute(cli: Cli) -> Result<(), String> {
         }
         Commands::Sync { dry_run } => run_sync(dry_run, &[], &[]),
         Commands::Install { packages } => {
-            let mut remote_pkgs = Vec::new();
-            let mut local_paths = Vec::new();
-            for p in packages {
-                if p.contains('/') || p.ends_with(".tar.gz") || p.ends_with(".tgz") {
-                    local_paths.push(p);
-                } else {
-                    remote_pkgs.push(p);
+            for p in &packages {
+                if p.contains('/')
+                    || p.ends_with(".tar.gz")
+                    || p.ends_with(".tgz")
+                    || p.ends_with(".tar.xz")
+                    || p.ends_with(".tar.zst")
+                    || p.ends_with(".tar")
+                {
+                    return Err(format!(
+                        "Local package tarballs and paths are not supported by 'straylight install': '{}'. Use 'straylight pkg install' instead.",
+                        p
+                    ));
                 }
             }
-            if !local_paths.is_empty() {
-                use std::os::fd::AsFd;
-                let mut client = VarlinkClient::connect(&socket_path())?;
-                for lp in local_paths {
-                    let f = std::fs::File::open(&lp)
-                        .map_err(|e| format!("Failed to open local package '{}': {}", lp, e))?;
-                    let fname = std::path::Path::new(&lp)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("package.tar.gz");
-                    let imp = client.import_local_package(fname, f.as_fd())?;
-                    println!(
-                        "{} Staged local override {} v{} ({})",
-                        style("✓").green().bold(),
-                        imp.pkg_name,
-                        imp.version,
-                        &imp.sha256[..12.min(imp.sha256.len())]
-                    );
-                }
-            }
-            run_sync(false, &remote_pkgs, &[])
+            run_sync(false, &packages, &[])
         }
         Commands::Uninstall { packages } => run_sync(false, &[], &packages),
         Commands::Prune { keep, recover_only } => {
@@ -397,7 +379,6 @@ fn execute(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
         },
-        Commands::Build(args) => run_pkg_build(args),
         Commands::InstallPkg { root, target } => {
             install::install_package_with_root(&target, root.as_deref())?;
             println!(
@@ -499,12 +480,7 @@ mod tests {
                 command: PkgCommands::Install { .. }
             }
         ));
-        assert!(matches!(
-            Cli::try_parse_from(["straylight", "build", "--stale"])
-                .unwrap()
-                .command,
-            Commands::Build(_)
-        ));
+        assert!(Cli::try_parse_from(["straylight", "build", "--stale"]).is_err());
         assert!(matches!(
             Cli::try_parse_from([
                 "straylight",
@@ -517,5 +493,27 @@ mod tests {
             .command,
             Commands::InstallPkg { .. }
         ));
+    }
+
+    #[test]
+    fn test_install_rejects_tarballs_and_paths() {
+        for arg in [
+            "zlib.tar.gz",
+            "zlib.tgz",
+            "zlib.tar.xz",
+            "zlib.tar.zst",
+            "zlib.tar",
+            "./zlib-1.3.2.tar.gz",
+            "/tmp/zlib",
+        ] {
+            let cli = Cli::try_parse_from(["straylight", "install", arg]).unwrap();
+            let err = execute(cli).unwrap_err();
+            assert!(
+                err.contains("not supported by 'straylight install'"),
+                "unexpected error for {}: {}",
+                arg,
+                err
+            );
+        }
     }
 }

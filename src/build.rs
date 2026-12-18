@@ -59,7 +59,7 @@ fn run_sandbox_build(
 ) -> Result<(), String> {
     // Phase 0: Check privileges and environments
     if !is_root() {
-        return Err("Unauthorized: 'straylight build' requires root/sudo privileges to run systemd-nspawn sandboxes.".to_string());
+        return Err("Unauthorized: 'straylight pkg build' requires root/sudo privileges to run systemd-nspawn sandboxes.".to_string());
     }
 
     let packages_dir = std::env::var("STRAYLIGHT_PACKAGES_ROOT")
