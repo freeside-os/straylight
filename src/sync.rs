@@ -247,7 +247,31 @@ fn entry_filename_for_gen(gen_name: &str) -> String {
     format!("freeside-{}.conf", suffix)
 }
 
-fn format_loader_entry(gen_name: &str, uki_filename: &str) -> String {
+const DEFAULT_KERNEL_CMDLINE: &str = "root=gpt-auto rw console=tty0 console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 fsck.mode=skip";
+
+fn normalize_base_cmdline(raw: &str) -> String {
+    raw.split_whitespace()
+        .filter(|tok| !tok.starts_with("rootflags="))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn read_base_cmdline(rootfs: &Path) -> String {
+    let path = rootfs.join("usr/lib/kernel/cmdline");
+    match fs::read_to_string(&path) {
+        Ok(contents) => {
+            let normalized = normalize_base_cmdline(&contents);
+            if normalized.is_empty() {
+                DEFAULT_KERNEL_CMDLINE.to_string()
+            } else {
+                normalized
+            }
+        }
+        Err(_) => DEFAULT_KERNEL_CMDLINE.to_string(),
+    }
+}
+
+fn format_loader_entry(gen_name: &str, uki_filename: &str, base_cmdline: &str) -> String {
     let (title, version) = if gen_name == "@rootfs_gen0" {
         ("Freeside OS (Generation 0)".to_string(), "0".to_string())
     } else if let Some(rest) = gen_name.strip_prefix("@rootfs_")
@@ -260,9 +284,15 @@ fn format_loader_entry(gen_name: &str, uki_filename: &str) -> String {
     } else {
         (format!("Freeside OS ({})", gen_name), "0".to_string())
     };
+    let normalized = normalize_base_cmdline(base_cmdline);
+    let options = if normalized.is_empty() {
+        format!("rootflags=subvol={}", gen_name)
+    } else {
+        format!("{} rootflags=subvol={}", normalized, gen_name)
+    };
     format!(
-        "title      {}\nversion    {}\nsort-key   freeside\nefi        /EFI/freeside/{}\noptions    rootflags=subvol={}\n",
-        title, version, uki_filename, gen_name
+        "title      {}\nversion    {}\nsort-key   freeside\nefi        /EFI/freeside/{}\noptions    {}\n",
+        title, version, uki_filename, options
     )
 }
 
@@ -1218,6 +1248,8 @@ impl<B: SystemBackend> SyncEngine<B> {
         )
         .map_err(StraylightError::TransactionFailed)?;
 
+        let base_cmdline = read_base_cmdline(&staging_root);
+
         on_progress(ProgressEvent {
             phase: "commit".to_string(),
             message: format!("Activating generation {}", next_gen),
@@ -1230,7 +1262,7 @@ impl<B: SystemBackend> SyncEngine<B> {
 
         if let Some(uki_fname) = &active_uki_name {
             let entry_path = self.paths.boot_entries_dir.join(&target_entry_name);
-            let entry_body = format_loader_entry(&next_gen, uki_fname);
+            let entry_body = format_loader_entry(&next_gen, uki_fname, &base_cmdline);
             write_atomic_bytes(&entry_path, entry_body.as_bytes())
                 .map_err(StraylightError::TransactionFailed)?;
         }
@@ -1510,7 +1542,7 @@ mod tests {
         fs::create_dir_all(&paths.boot_entries_dir).unwrap();
         fs::write(
             paths.boot_entries_dir.join("freeside-gen0.conf"),
-            format_loader_entry("@rootfs_gen0", "uki-7.1.3.efi"),
+            format_loader_entry("@rootfs_gen0", "uki-7.1.3.efi", DEFAULT_KERNEL_CMDLINE),
         )
         .unwrap();
 
@@ -1674,7 +1706,15 @@ mod tests {
         assert!(gen1_entry.exists());
         let entry_txt = fs::read_to_string(&gen1_entry).unwrap();
         assert!(entry_txt.contains("efi        /EFI/freeside/uki-7.1.3.efi"));
-        assert!(entry_txt.contains(&format!("options    rootflags=subvol={}", expected_gen)));
+        let options_line = entry_txt
+            .lines()
+            .find(|line| line.starts_with("options    "))
+            .expect("missing options line in loader entry");
+        assert!(options_line.contains("root=gpt-auto"));
+        assert!(options_line.contains("rw"));
+        assert!(options_line.contains("console=ttyS0,115200n8"));
+        assert!(options_line.contains("fsck.mode=skip"));
+        assert!(options_line.contains(&format!("rootflags=subvol={}", expected_gen)));
 
         // Pre-reboot status() and sync() must read the staged default generation (no false drift!)
         let st_pre = engine.status().unwrap();
@@ -2077,5 +2117,45 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         handle.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_read_base_cmdline_and_format_loader_entry_custom() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let cmdline_dir = dir.join("usr/lib/kernel");
+        fs::create_dir_all(&cmdline_dir).unwrap();
+        fs::write(
+            cmdline_dir.join("cmdline"),
+            "  root=gpt-auto   rw\n  rootflags=subvol=@rootfs_gen0   console=ttyS0,115200n8\tquiet \n",
+        )
+        .unwrap();
+
+        let base = read_base_cmdline(&dir);
+        assert_eq!(base, "root=gpt-auto rw console=ttyS0,115200n8 quiet");
+
+        let entry = format_loader_entry("@rootfs_1_abcd1234", "uki-7.1.3.efi", &base);
+        assert!(entry.contains(
+            "options    root=gpt-auto rw console=ttyS0,115200n8 quiet rootflags=subvol=@rootfs_1_abcd1234\n"
+        ));
+        assert_eq!(entry.matches("rootflags=").count(), 1);
+
+        let empty_entry = format_loader_entry("@rootfs_1_abcd1234", "uki-7.1.3.efi", "   \n");
+        assert!(empty_entry.contains("options    rootflags=subvol=@rootfs_1_abcd1234\n"));
+    }
+
+    #[test]
+    fn test_read_base_cmdline_missing_falls_back_to_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+
+        let base = read_base_cmdline(&dir);
+        assert_eq!(base, DEFAULT_KERNEL_CMDLINE);
+
+        let entry = format_loader_entry("@rootfs_gen0", "uki-7.1.3.efi", &base);
+        assert!(entry.contains(&format!(
+            "options    {} rootflags=subvol=@rootfs_gen0\n",
+            DEFAULT_KERNEL_CMDLINE
+        )));
     }
 }

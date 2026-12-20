@@ -69,6 +69,38 @@ pub fn get_peer_credentials(stream: &UnixStream) -> Result<PeerCredentials, Stra
     })
 }
 
+fn build_subject_details<'a>(
+    creds: &'a PeerCredentials,
+) -> Result<HashMap<&'static str, Value<'a>>, StraylightError> {
+    let uid_i32 = i32::try_from(creds.uid).map_err(|_| {
+        StraylightError::Unauthorized(format!("Peer UID {} exceeds Polkit i32 range", creds.uid))
+    })?;
+
+    let mut subject_details: HashMap<&'static str, Value<'a>> = HashMap::new();
+    if let Some(pidfd) = &creds.pidfd {
+        subject_details.insert("pidfd", Value::Fd(Fd::from(pidfd.as_fd())));
+        subject_details.insert("uid", Value::I32(uid_i32));
+    } else {
+        if creds.pid == 0 || creds.start_time == 0 {
+            return Err(StraylightError::Unauthorized(
+                "Unable to verify peer process start time for Polkit".to_string(),
+            ));
+        }
+        let current_start = read_proc_start_time(creds.pid).ok_or_else(|| {
+            StraylightError::Unauthorized("Peer process no longer exists".to_string())
+        })?;
+        if current_start != creds.start_time {
+            return Err(StraylightError::Unauthorized(
+                "Peer PID reuse detected; authorization rejected".to_string(),
+            ));
+        }
+        subject_details.insert("pid", Value::U32(creds.pid));
+        subject_details.insert("start-time", Value::U64(creds.start_time));
+        subject_details.insert("uid", Value::I32(uid_i32));
+    }
+    Ok(subject_details)
+}
+
 pub fn authorize(
     creds: &PeerCredentials,
     action_id: &str,
@@ -87,28 +119,7 @@ pub fn authorize(
         ))
     })?;
 
-    let mut subject_details: HashMap<&str, Value<'_>> = HashMap::new();
-    if let Some(pidfd) = &creds.pidfd {
-        subject_details.insert("pidfd", Value::Fd(Fd::from(pidfd.as_fd())));
-        subject_details.insert("uid", Value::U32(creds.uid));
-    } else {
-        if creds.pid == 0 || creds.start_time == 0 {
-            return Err(StraylightError::Unauthorized(
-                "Unable to verify peer process start time for Polkit".to_string(),
-            ));
-        }
-        let current_start = read_proc_start_time(creds.pid).ok_or_else(|| {
-            StraylightError::Unauthorized("Peer process no longer exists".to_string())
-        })?;
-        if current_start != creds.start_time {
-            return Err(StraylightError::Unauthorized(
-                "Peer PID reuse detected; authorization rejected".to_string(),
-            ));
-        }
-        subject_details.insert("pid", Value::U32(creds.pid));
-        subject_details.insert("start-time", Value::U64(creds.start_time));
-        subject_details.insert("uid", Value::U32(creds.uid));
-    }
+    let subject_details = build_subject_details(creds)?;
 
     let seq = AUTH_SEQ.fetch_add(1, Ordering::Relaxed);
     let cancellation_id = format!("straylight-{}-{}", creds.pid, seq);
@@ -192,5 +203,62 @@ pub fn authorize(
             "Polkit denied action '{}' for uid {} (pid {})",
             action_id, creds.uid, creds.pid
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::process::Pid;
+
+    #[test]
+    fn test_subject_details_pidfd_uses_i32_uid() {
+        let pid = std::process::id();
+        let pidfd = pidfd_open(Pid::from_raw(pid as i32).unwrap(), PidfdFlags::empty()).unwrap();
+        let creds = PeerCredentials {
+            pid,
+            uid: 1000,
+            gid: 1000,
+            start_time: 1,
+            pidfd: Some(pidfd),
+        };
+
+        let details = build_subject_details(&creds).unwrap();
+        assert!(matches!(details.get("pidfd"), Some(Value::Fd(_))));
+        assert!(matches!(details.get("uid"), Some(Value::I32(1000))));
+    }
+
+    #[test]
+    fn test_subject_details_pid_fallback_uses_i32_uid() {
+        let pid = std::process::id();
+        let start_time = read_proc_start_time(pid).unwrap();
+        let creds = PeerCredentials {
+            pid,
+            uid: 1000,
+            gid: 1000,
+            start_time,
+            pidfd: None,
+        };
+
+        let details = build_subject_details(&creds).unwrap();
+        assert!(matches!(details.get("pid"), Some(Value::U32(p)) if *p == pid));
+        assert!(matches!(details.get("start-time"), Some(Value::U64(st)) if *st == start_time));
+        assert!(matches!(details.get("uid"), Some(Value::I32(1000))));
+    }
+
+    #[test]
+    fn test_subject_details_rejects_uid_overflow() {
+        let pid = std::process::id();
+        let start_time = read_proc_start_time(pid).unwrap();
+        let creds = PeerCredentials {
+            pid,
+            uid: u32::MAX,
+            gid: 1000,
+            start_time,
+            pidfd: None,
+        };
+
+        let err = build_subject_details(&creds).unwrap_err();
+        assert!(matches!(err, StraylightError::Unauthorized(_)));
     }
 }

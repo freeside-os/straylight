@@ -3,10 +3,13 @@
 use clap::{Args, Parser, Subcommand};
 use console::{Term, style};
 use indicatif::{ProgressBar, ProgressStyle};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use straylight::build;
 use straylight::install;
+use straylight::repo_publish::{
+    GenerateRepoOptions, generate_ed25519_keypair, generate_repo, sign_repo_dir,
+};
 use straylight::varlink::{DEFAULT_SOCKET_PATH, VarlinkClient};
 
 #[derive(Parser, Debug)]
@@ -72,6 +75,11 @@ enum Commands {
         #[command(subcommand)]
         command: PkgCommands,
     },
+    /// Release repository publishing, key generation, and signing commands
+    Repo {
+        #[command(subcommand)]
+        command: RepoCommands,
+    },
     /// Legacy alias for `straylight pkg install`
     #[command(name = "install-pkg", hide = true)]
     InstallPkg {
@@ -94,6 +102,52 @@ enum PkgCommands {
         root: Option<PathBuf>,
         /// Path to .tar.gz or cached <name>-<version>
         target: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum RepoCommands {
+    /// Generate an Ed25519 signing keypair for repository manifests
+    Keygen {
+        /// Directory to write <key_id>.key and <key_id>.pub
+        #[arg(long)]
+        output_dir: PathBuf,
+    },
+    /// Generate channel.toml and trees/<tree_hash>.toml from built packages
+    Generate {
+        /// Path to packages/ directory (defaults to STRAYLIGHT_PACKAGES_ROOT or ./packages)
+        #[arg(long)]
+        packages_dir: Option<PathBuf>,
+        /// Path to built tarballs directory (defaults to STRAYLIGHT_BUILDER_OUTPUT_ROOT or ./build/packages)
+        #[arg(long)]
+        tarballs_dir: Option<PathBuf>,
+        /// Path to system/profiles.toml (defaults to ./system/profiles.toml)
+        #[arg(long)]
+        profiles: Option<PathBuf>,
+        /// Output repository directory (defaults to $STRAYLIGHT_BUILDER_ROOT/repo or ./build/repo)
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Release channel name
+        #[arg(long, default_value = "stable")]
+        channel: String,
+        /// Path to Ed25519 private key (.key/.pem) for signing
+        #[arg(long)]
+        signing_key: Option<PathBuf>,
+        /// Explicit monotonic channel sequence number
+        #[arg(long)]
+        sequence: Option<u64>,
+        /// Generate metadata without copying tarballs
+        #[arg(long)]
+        no_copy: bool,
+    },
+    /// Sign an existing repository directory (channel.toml and trees/*.toml)
+    Sign {
+        /// Repository directory containing channel.toml and trees/
+        #[arg(long)]
+        repo_dir: PathBuf,
+        /// Path to Ed25519 private key (.key/.pem)
+        #[arg(long)]
+        signing_key: PathBuf,
     },
 }
 
@@ -164,20 +218,19 @@ fn run_sync(
     let mut client = VarlinkClient::connect(&socket_path())?;
     let is_tty = Term::stderr().is_term();
 
-    let pb = if is_tty {
-        let bar = ProgressBar::new_spinner();
-        bar.set_style(
-            ProgressStyle::with_template("{spinner:.cyan} [{pos}/{len}] {msg}")
-                .unwrap_or_else(|_| ProgressStyle::default_spinner()),
-        );
-        bar.enable_steady_tick(Duration::from_millis(80));
-        Some(bar)
-    } else {
-        None
-    };
+    let mut pb: Option<ProgressBar> = None;
 
     let res = client.sync_with_changes(dry_run, add_packages, remove_packages, |ev| {
-        if let Some(bar) = &pb {
+        if is_tty {
+            let bar = pb.get_or_insert_with(|| {
+                let bar = ProgressBar::new_spinner();
+                bar.set_style(
+                    ProgressStyle::with_template("{spinner:.cyan} [{pos}/{len}] {msg}")
+                        .unwrap_or_else(|_| ProgressStyle::default_spinner()),
+                );
+                bar.enable_steady_tick(Duration::from_millis(80));
+                bar
+            });
             if let (Some(c), Some(t)) = (ev.current, ev.total) {
                 bar.set_length(t);
                 bar.set_position(c);
@@ -379,6 +432,85 @@ fn execute(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
         },
+        Commands::Repo { command } => match command {
+            RepoCommands::Keygen { output_dir } => {
+                let kp = generate_ed25519_keypair(&output_dir).map_err(|e| e.to_string())?;
+                println!(
+                    "{} Generated Ed25519 keypair: {} / {}",
+                    style("✓").green().bold(),
+                    kp.secret_key_path.display(),
+                    kp.public_key_path.display()
+                );
+                Ok(())
+            }
+            RepoCommands::Generate {
+                packages_dir,
+                tarballs_dir,
+                profiles,
+                output,
+                channel,
+                signing_key,
+                sequence,
+                no_copy,
+            } => {
+                let pkg_dir = packages_dir
+                    .or_else(|| {
+                        std::env::var("STRAYLIGHT_PACKAGES_ROOT")
+                            .ok()
+                            .map(PathBuf::from)
+                    })
+                    .unwrap_or_else(|| PathBuf::from("packages"));
+                let tar_dir = tarballs_dir
+                    .or_else(|| {
+                        std::env::var("STRAYLIGHT_BUILDER_OUTPUT_ROOT")
+                            .ok()
+                            .map(PathBuf::from)
+                    })
+                    .unwrap_or_else(|| PathBuf::from("build/packages"));
+                let prof_path = profiles.unwrap_or_else(|| {
+                    pkg_dir
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join("system/profiles.toml")
+                });
+                let out_dir = output.unwrap_or_else(|| {
+                    std::env::var("STRAYLIGHT_BUILDER_ROOT")
+                        .ok()
+                        .map(|r| PathBuf::from(r).join("repo"))
+                        .unwrap_or_else(|| PathBuf::from("build/repo"))
+                });
+                let res = generate_repo(&GenerateRepoOptions {
+                    packages_dir: pkg_dir,
+                    tarballs_dir: tar_dir,
+                    profiles_path: prof_path,
+                    output_dir: out_dir,
+                    channel,
+                    copy_artifacts: !no_copy,
+                    signing_key,
+                    sequence,
+                })
+                .map_err(|e| e.to_string())?;
+                println!("Channel:   {} (seq {})", res.channel, res.sequence);
+                println!("Tree Hash: {}", res.tree_hash);
+                println!("Packages:  {} indexed", res.packages_count);
+                println!("Signed:    {}", res.signed);
+                println!("Output:    {}", res.output_dir.display());
+                Ok(())
+            }
+            RepoCommands::Sign {
+                repo_dir,
+                signing_key,
+            } => {
+                let res = sign_repo_dir(&repo_dir, &signing_key).map_err(|e| e.to_string())?;
+                println!(
+                    "{} Signed {} and {} tree manifest(s).",
+                    style("✓").green().bold(),
+                    res.channel_sig_path.display(),
+                    res.tree_sig_paths.len()
+                );
+                Ok(())
+            }
+        },
         Commands::InstallPkg { root, target } => {
             install::install_package_with_root(&target, root.as_deref())?;
             println!(
@@ -492,6 +624,45 @@ mod tests {
             .unwrap()
             .command,
             Commands::InstallPkg { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["straylight", "repo", "keygen", "--output-dir", "/tmp/keys"])
+                .unwrap()
+                .command,
+            Commands::Repo {
+                command: RepoCommands::Keygen { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "straylight",
+                "repo",
+                "generate",
+                "--channel",
+                "nightly",
+                "--no-copy"
+            ])
+            .unwrap()
+            .command,
+            Commands::Repo {
+                command: RepoCommands::Generate { no_copy: true, .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "straylight",
+                "repo",
+                "sign",
+                "--repo-dir",
+                "/tmp/repo",
+                "--signing-key",
+                "/tmp/k.key"
+            ])
+            .unwrap()
+            .command,
+            Commands::Repo {
+                command: RepoCommands::Sign { .. }
+            }
         ));
     }
 

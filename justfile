@@ -4,8 +4,9 @@ set dotenv-load := false
 proj_dir := source_directory()
 root_dir := proj_dir + "/.."
 root_build := root_dir + "/build"
+packages_dir := root_dir + "/packages"
 
-# Build the straylight package manager CLI binary
+# Build the straylight package manager CLI binary and sync with packages/straylight
 build:
     @echo "=== [straylight] Building Straylight CLI ==="
     cargo test
@@ -15,6 +16,22 @@ build:
     rm -f "{{root_build}}/straylight" "{{root_build}}/straylightd"
     cp target/release/straylight "{{root_build}}/straylight"
     cp target/release/straylightd "{{root_build}}/straylightd"
+    @echo "=== [straylight] Packaging deterministic source tarball ==="
+    tar \
+        --exclude='.git' \
+        --exclude='target' \
+        --exclude='.straylight' \
+        --exclude='.cargo' \
+        --sort=name \
+        --owner=0 \
+        --group=0 \
+        --numeric-owner \
+        --mtime='@0' \
+        -cf - -C "{{root_dir}}" straylight | gzip -n > "{{packages_dir}}/straylight/straylight-1.0.0.tar.gz"
+    @echo "=== [straylight] Updating packages/straylight/package.manifest ==="
+    @checksum="$(sha256sum "{{packages_dir}}/straylight/straylight-1.0.0.tar.gz" | awk '{print $1}')" && \
+        echo "New checksum: $checksum" && \
+        sed -i -E "s/value = \"[a-f0-9]{64}\"/value = \"$checksum\"/g" "{{packages_dir}}/straylight/package.manifest"
     @echo "=== Build Completed! Binaries ready at build/straylight and build/straylightd ==="
 
 # Run straylight unit and integration tests

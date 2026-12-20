@@ -9,7 +9,7 @@ Straylight is split into two binaries sharing a common library (`src/lib.rs`):
 1. **User-Space CLI (`straylight`):** Built with `clap`, `console`, and `indicatif`. Handles local developer package workflows (`straylight pkg build`, `straylight pkg install`) and forwards all system-level commands over Varlink to `straylightd`.
 2. **Privileged System Daemon (`straylightd`):** Socket-activated on demand via `systemd` (`straylightd.socket` → `/run/straylightd.sock`), exiting cleanly after a configurable idle timeout (`STRAYLIGHTD_IDLE_TIMEOUT_SECS`, default `60`s).
    * **Varlink IPC (`org.freeside.straylight`):** Canonical IDL at [varlink/org.freeside.straylight.varlink](varlink/org.freeside.straylight.varlink) supporting `org.varlink.service.GetInfo` / `GetInterfaceDescription`, `Hello` handshake, and streaming `ProgressEvent` replies.
-   * **Authorization:** Inspects peer `(pid, uid, gid)` via `SO_PEERCRED`. Root callers (`uid == 0`) fast-path without D-Bus; non-root callers are authorized per-action via `polkitd` over system D-Bus (`auth_admin_keep`).
+   * **Authorization:** Inspects peer `(pid, uid, gid)` via `SO_PEERCRED`. Root callers (`uid == 0`) fast-path without D-Bus; non-root callers are authorized per-action via `polkitd` over system D-Bus (`polkit/10-straylight.rules` grants `wheel` group members passwordless access, while non-`wheel` callers fall back to `org.freeside.straylight.policy` `auth_admin` / `auth_admin_keep` via an active Polkit agent).
    * **Atomic Btrfs Generations & Recovery:** Performs 3-way Merkle reconciliation across `/etc/freeside/packages.toml` (desired state), `/usr/lib/freeside/tree.toml` (installed state), and upstream `channel.toml` / `trees/<hash>.toml`. Stages `@rootfs.next` under `subvolid=5` with an RAII `BtrfsPoolGuard`, tracks Pacman-style ownership in `/usr/lib/freeside/db/<pkg>.files`, stages versioned UKIs on `/boot/EFI/Linux/`, and uses `/var/lib/freeside/sync-state.toml` + `straylight-recover.service` for power-loss recovery.
 
 ## CLI Command Usage
@@ -37,7 +37,8 @@ straylight pkg install <tarball|name-ver> # Single-pass differential install int
 * `systemd/straylightd.socket` — Socket activation listener at `/run/straylightd.sock` (`0666`)
 * `systemd/straylightd.service` — On-demand daemon (`/usr/libexec/straylightd`)
 * `systemd/straylight-recover.service` — Boot-time crash recovery (`ConditionPathExists=/var/lib/freeside/sync-state.toml`)
-* `polkit/org.freeside.straylight.policy` — Polkit actions `org.freeside.straylight.sync` & `org.freeside.straylight.manage-packages`
+* `polkit/org.freeside.straylight.policy` — Polkit actions `org.freeside.straylight.sync`, `org.freeside.straylight.manage-packages`, & `org.freeside.straylight.prune`
+* `polkit/10-straylight.rules` — Polkit rule granting `wheel` group passwordless access to `org.freeside.straylight.*` actions
 * `repos.toml` — Default upstream repository config (`/usr/lib/freeside/repos.toml`)
 
 ## Build & Test

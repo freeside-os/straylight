@@ -1,0 +1,8 @@
+polkit.addRule(function(action, subject) {
+    if ((action.id == "org.freeside.straylight.sync" ||
+         action.id == "org.freeside.straylight.manage-packages" ||
+         action.id == "org.freeside.straylight.prune") &&
+        subject.isInGroup("wheel")) {
+        return polkit.Result.YES;
+    }
+});
