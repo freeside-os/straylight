@@ -1,16 +1,21 @@
 use crate::error::StraylightError;
-use crate::install::compute_sha256_of_file;
-use crate::repo::{DOMAIN_CHANNEL_V1, DOMAIN_TREE_V1, compute_merkle_tree_hash};
-use crate::schema::{ChannelManifest, ProfileDef, RepoPackage, RepoTreeManifest};
+use crate::install::{compute_sha256_of_file, create_unique_temp_file};
+use crate::repo::{DOMAIN_HEAD_V1, DOMAIN_TREE_V1, compute_merkle_tree_hash, validate_branch_name};
+use crate::schema::{
+    BuildProvenance, HeadManifest, ProfileDef, RepoPackage, RepoTreeManifest, load_toml,
+    write_toml_atomic,
+};
 use ed25519_dalek::{Signer, SigningKey};
+use flate2::read::GzDecoder;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tar::Archive;
 
 const ED25519_PKCS8_PREFIX: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
@@ -19,6 +24,14 @@ const ED25519_PKCS8_PREFIX: [u8; 16] = [
 #[derive(Debug, Deserialize)]
 struct PackageManifestFile {
     package: PackageMeta,
+    #[serde(default)]
+    sources: Vec<PackageSourceEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PackageSourceEntry {
+    #[serde(default)]
+    file: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -57,24 +70,26 @@ struct LoadedPackageManifest {
 #[derive(Debug, Clone)]
 pub struct GenerateRepoOptions {
     pub packages_dir: PathBuf,
-    pub tarballs_dir: PathBuf,
+    pub tarballs_dir: Option<PathBuf>,
     pub profiles_path: PathBuf,
     pub output_dir: PathBuf,
-    pub channel: String,
+    pub branch: String,
     pub copy_artifacts: bool,
     pub signing_key: Option<PathBuf>,
-    pub sequence: Option<u64>,
+    pub base_tree: Option<PathBuf>,
+    pub add_tarballs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
 pub struct GenerateRepoResult {
     pub tree_hash: String,
     pub tree_sha256: String,
-    pub sequence: u64,
-    pub channel: String,
+    pub branch: String,
     pub packages_count: usize,
     pub signed: bool,
     pub output_dir: PathBuf,
+    pub head_path: PathBuf,
+    pub tree_path: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -86,7 +101,7 @@ pub struct KeypairPaths {
 
 #[derive(Debug, Clone)]
 pub struct SignRepoResult {
-    pub channel_sig_path: PathBuf,
+    pub head_sig_paths: Vec<PathBuf>,
     pub tree_sig_paths: Vec<PathBuf>,
 }
 
@@ -354,23 +369,45 @@ pub fn generate_ed25519_keypair(output_dir: &Path) -> Result<KeypairPaths, Stray
     })
 }
 
+fn collect_branch_head_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), StraylightError> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir).map_err(io_err)? {
+        let entry = entry.map_err(io_err)?;
+        let p = entry.path();
+        if p.is_dir() {
+            collect_branch_head_files(&p, out)?;
+        } else if p.is_file() && p.file_name().and_then(|n| n.to_str()) == Some("head.toml") {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
 pub fn sign_repo_dir(
     repo_dir: &Path,
     signing_key_path: &Path,
 ) -> Result<SignRepoResult, StraylightError> {
     let sk = load_ed25519_signing_key(signing_key_path)?;
-    let channel_path = repo_dir.join("channel.toml");
-    if !channel_path.is_file() {
+    let mut head_files = Vec::new();
+    collect_branch_head_files(&repo_dir.join("branches"), &mut head_files)?;
+    head_files.sort();
+    if head_files.is_empty() {
         return Err(StraylightError::InvalidInput(format!(
-            "channel.toml not found in {}",
+            "No branches/*/head.toml found in {}",
             repo_dir.display()
         )));
     }
 
-    let channel_bytes = fs::read(&channel_path).map_err(io_err)?;
-    let channel_sig = sign_manifest_bytes(DOMAIN_CHANNEL_V1, &channel_bytes, &sk);
-    let channel_sig_path = repo_dir.join("channel.toml.sig");
-    fs::write(&channel_sig_path, format!("{}\n", channel_sig)).map_err(io_err)?;
+    let mut head_sig_paths = Vec::new();
+    for head_path in head_files {
+        let head_bytes = fs::read(&head_path).map_err(io_err)?;
+        let head_sig = sign_manifest_bytes(DOMAIN_HEAD_V1, &head_bytes, &sk);
+        let sig_path = PathBuf::from(format!("{}.sig", head_path.display()));
+        fs::write(&sig_path, format!("{}\n", head_sig)).map_err(io_err)?;
+        head_sig_paths.push(sig_path);
+    }
 
     let mut tree_sig_paths = Vec::new();
     let trees_dir = repo_dir.join("trees");
@@ -392,9 +429,176 @@ pub fn sign_repo_dir(
     }
 
     Ok(SignRepoResult {
-        channel_sig_path,
+        head_sig_paths,
         tree_sig_paths,
     })
+}
+
+fn hash_leaf_file_into(
+    h: &mut Sha256,
+    relpath: &str,
+    full_path: &Path,
+) -> Result<(), StraylightError> {
+    let meta = fs::metadata(full_path).map_err(io_err)?;
+    h.update(relpath.as_bytes());
+    h.update(b"\0");
+    h.update(meta.len().to_string().as_bytes());
+    h.update(b"\0");
+    let mut f = fs::File::open(full_path).map_err(io_err)?;
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = f.read(&mut buf).map_err(io_err)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(())
+}
+
+fn walk_dir_leaves_into(
+    h: &mut Sha256,
+    relpath: &str,
+    dir_path: &Path,
+) -> Result<(), StraylightError> {
+    let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(dir_path).map_err(io_err)? {
+        let entry = entry.map_err(io_err)?;
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let child_rel = format!("{}/{}", relpath, name);
+        if p.is_dir() {
+            subdirs.push((child_rel, p));
+        } else {
+            files.push((child_rel, p));
+        }
+    }
+    subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (file_rel, file_path) in files {
+        hash_leaf_file_into(h, &file_rel, &file_path)?;
+    }
+    for (sub_rel, sub_path) in subdirs {
+        walk_dir_leaves_into(h, &sub_rel, &sub_path)?;
+    }
+    Ok(())
+}
+
+fn hash_file_into(h: &mut Sha256, relpath: &str, full_path: &Path) -> Result<(), StraylightError> {
+    if !full_path.exists() {
+        h.update(relpath.as_bytes());
+        h.update(b"\0MISSING\0");
+        return Ok(());
+    }
+    if full_path.is_dir() {
+        h.update(relpath.as_bytes());
+        h.update(b"\0DIR\0");
+        return walk_dir_leaves_into(h, relpath, full_path);
+    }
+    hash_leaf_file_into(h, relpath, full_path)
+}
+
+pub fn compute_recipe_sha256(pkg_dir: &Path) -> Result<String, StraylightError> {
+    let manifest_path = pkg_dir.join("package.manifest");
+    if !manifest_path.is_file() {
+        return Err(StraylightError::InvalidInput(format!(
+            "package.manifest not found in {}",
+            pkg_dir.display()
+        )));
+    }
+    let raw = fs::read_to_string(&manifest_path).map_err(io_err)?;
+    let parsed: PackageManifestFile = toml::from_str(&raw).map_err(|e| {
+        StraylightError::InvalidInput(format!("Failed parsing {}: {}", manifest_path.display(), e))
+    })?;
+
+    let mut h = Sha256::new();
+    for fixed in ["package.manifest", "package.justfile"] {
+        let fpath = pkg_dir.join(fixed);
+        if fpath.exists() {
+            hash_file_into(&mut h, fixed, &fpath)?;
+        }
+    }
+    let mut local_files: BTreeSet<String> = BTreeSet::new();
+    for src in parsed.sources {
+        if let Some(f) = src.file
+            && !f.is_empty()
+        {
+            local_files.insert(f);
+        }
+    }
+    for rel in local_files {
+        hash_file_into(&mut h, &rel, &pkg_dir.join(&rel))?;
+    }
+    Ok(encode_hex(&h.finalize()))
+}
+
+pub fn read_tarball_manifest_and_provenance(
+    tarball_path: &Path,
+) -> Result<(String, String, Option<BuildProvenance>), StraylightError> {
+    let file = fs::File::open(tarball_path).map_err(io_err)?;
+    let gz = GzDecoder::new(file);
+    let mut archive = Archive::new(gz);
+    let mut manifest_text: Option<String> = None;
+    let mut build_text: Option<String> = None;
+
+    for entry in archive.entries().map_err(io_err)? {
+        let entry = entry.map_err(io_err)?;
+        let path = entry.path().map_err(io_err)?;
+        let norm = path
+            .to_string_lossy()
+            .trim_start_matches("./")
+            .to_string();
+        if norm == "meta/package.manifest" {
+            let mut s = String::new();
+            entry.take(1024 * 1024).read_to_string(&mut s).map_err(io_err)?;
+            manifest_text = Some(s);
+        } else if norm == "meta/build.toml" {
+            let mut s = String::new();
+            entry.take(1024 * 1024).read_to_string(&mut s).map_err(io_err)?;
+            build_text = Some(s);
+        }
+        if manifest_text.is_some() && build_text.is_some() {
+            break;
+        }
+    }
+
+    let manifest_raw = manifest_text.ok_or_else(|| {
+        StraylightError::InvalidInput(format!(
+            "Tarball {} missing meta/package.manifest",
+            tarball_path.display()
+        ))
+    })?;
+    let parsed: PackageManifestFile = toml::from_str(&manifest_raw).map_err(|e| {
+        StraylightError::InvalidInput(format!(
+            "Failed parsing meta/package.manifest in {}: {}",
+            tarball_path.display(),
+            e
+        ))
+    })?;
+    let name = parsed.package.name.ok_or_else(|| {
+        StraylightError::InvalidInput(format!(
+            "meta/package.manifest in {} missing package.name",
+            tarball_path.display()
+        ))
+    })?;
+    let version = match parsed.package.version {
+        toml::Value::String(s) => s,
+        other => other.to_string().trim_matches('"').to_string(),
+    };
+    let provenance = match build_text {
+        Some(raw) => Some(toml::from_str::<BuildProvenance>(&raw).map_err(|e| {
+            StraylightError::InvalidInput(format!(
+                "Failed parsing meta/build.toml in {}: {}",
+                tarball_path.display(),
+                e
+            ))
+        })?),
+        None => None,
+    };
+    Ok((name, version, provenance))
 }
 
 fn load_all_package_manifests(
@@ -548,7 +752,7 @@ fn resolve_profile_packages(
     Ok(resolved.into_iter().collect())
 }
 
-fn find_package_tarball_any_build(
+pub fn find_package_tarball_any_build(
     tarballs_dir: &Path,
     pkg_name: &str,
     version: &str,
@@ -585,22 +789,40 @@ fn find_package_tarball_any_build(
     candidates.into_iter().next()
 }
 
-fn copy_if_needed(src: &Path, dst: &Path) -> Result<(), StraylightError> {
+fn stage_object_tgz(src: &Path, dst: &Path) -> Result<(), StraylightError> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(io_err)?;
     }
-    if dst.is_file()
-        && let (Ok(sm), Ok(dm)) = (fs::metadata(src), fs::metadata(dst))
-        && sm.len() == dm.len()
-        && sm.modified().ok() == dm.modified().ok()
-    {
+    if dst.is_file() {
         return Ok(());
     }
-    fs::copy(src, dst).map_err(io_err)?;
+    if fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    let (tmp, mut out) =
+        create_unique_temp_file(dst).map_err(StraylightError::TransactionFailed)?;
+    let mut inp = fs::File::open(src).map_err(io_err)?;
+    let copy_res = std::io::copy(&mut inp, &mut out)
+        .and_then(|_| out.flush())
+        .and_then(|_| out.sync_all());
+    drop(out);
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(io_err(e));
+    }
+    if dst.is_file() {
+        let _ = fs::remove_file(&tmp);
+        return Ok(());
+    }
+    fs::rename(&tmp, dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        io_err(e)
+    })?;
     Ok(())
 }
 
 pub fn generate_repo(opts: &GenerateRepoOptions) -> Result<GenerateRepoResult, StraylightError> {
+    validate_branch_name(&opts.branch)?;
     let manifests = load_all_package_manifests(&opts.packages_dir)?;
     let profiles = load_profiles(&opts.profiles_path)?;
 
@@ -610,32 +832,67 @@ pub fn generate_repo(opts: &GenerateRepoOptions) -> Result<GenerateRepoResult, S
         resolved_profiles.insert(profile_name.clone(), ProfileDef { packages: pkgs });
     }
 
-    let mut package_records: BTreeMap<String, RepoPackage> = BTreeMap::new();
-    for (pkg_name, m) in &manifests {
-        let Some(tarball) =
-            find_package_tarball_any_build(&opts.tarballs_dir, pkg_name, &m.version)
-        else {
-            continue;
-        };
-        let filename = tarball
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| StraylightError::InvalidInput("Invalid tarball filename".to_string()))?
-            .to_string();
-        let sha256 =
-            compute_sha256_of_file(&tarball).map_err(StraylightError::TransactionFailed)?;
-        let size = fs::metadata(&tarball).map_err(io_err)?.len();
-        if opts.copy_artifacts {
-            copy_if_needed(&tarball, &opts.output_dir.join("packages").join(&filename))?;
+    let mut package_records: BTreeMap<String, RepoPackage> = if let Some(base_path) = &opts.base_tree
+    {
+        let base_manifest: RepoTreeManifest =
+            load_toml(base_path).map_err(StraylightError::InvalidInput)?;
+        base_manifest.packages
+    } else {
+        BTreeMap::new()
+    };
+
+    if let Some(tarballs_dir) = &opts.tarballs_dir {
+        for (pkg_name, m) in &manifests {
+            let Some(tarball) =
+                find_package_tarball_any_build(tarballs_dir, pkg_name, &m.version)
+            else {
+                continue;
+            };
+            let sha256 =
+                compute_sha256_of_file(&tarball).map_err(StraylightError::TransactionFailed)?;
+            let size = fs::metadata(&tarball).map_err(io_err)?.len();
+            let rel = format!("objects/tgz/{}.tar.gz", sha256);
+            if opts.copy_artifacts {
+                stage_object_tgz(&tarball, &opts.output_dir.join(&rel))?;
+            }
+            package_records.insert(
+                pkg_name.clone(),
+                RepoPackage {
+                    version: m.version.clone(),
+                    tarball: Some(rel),
+                    sha256,
+                    size: Some(size),
+                    caidx: None,
+                    src_commit: None,
+                    recipe_sha256: None,
+                },
+            );
         }
+    }
+
+    for tarball in &opts.add_tarballs {
+        let (pkg_name, version, provenance) = read_tarball_manifest_and_provenance(tarball)?;
+        let sha256 =
+            compute_sha256_of_file(tarball).map_err(StraylightError::TransactionFailed)?;
+        let size = fs::metadata(tarball).map_err(io_err)?.len();
+        let rel = format!("objects/tgz/{}.tar.gz", sha256);
+        if opts.copy_artifacts {
+            stage_object_tgz(tarball, &opts.output_dir.join(&rel))?;
+        }
+        let (src_commit, recipe_sha256) = match provenance {
+            Some(p) => (p.src_commit, Some(p.recipe_sha256)),
+            None => (None, None),
+        };
         package_records.insert(
-            pkg_name.clone(),
+            pkg_name,
             RepoPackage {
-                version: m.version.clone(),
-                tarball: Some(format!("packages/{}", filename)),
+                version,
+                tarball: Some(rel),
                 sha256,
                 size: Some(size),
                 caidx: None,
+                src_commit,
+                recipe_sha256,
             },
         );
     }
@@ -656,33 +913,18 @@ pub fn generate_repo(opts: &GenerateRepoOptions) -> Result<GenerateRepoResult, S
     fs::write(&tree_toml_path, tree_toml.as_bytes()).map_err(io_err)?;
     let tree_sha256 = encode_hex(&Sha256::digest(tree_toml.as_bytes()));
 
-    let channel_toml_path = opts.output_dir.join("channel.toml");
-    let sequence = match opts.sequence {
-        Some(s) => s,
-        None => {
-            let prev_seq = if channel_toml_path.is_file() {
-                fs::read_to_string(&channel_toml_path)
-                    .ok()
-                    .and_then(|s| toml::from_str::<ChannelManifest>(&s).ok())
-                    .map(|c| c.sequence)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            prev_seq + 1
-        }
-    };
-
-    let channel_manifest = ChannelManifest {
-        channel: opts.channel.clone(),
+    let branch_dir = opts.output_dir.join("branches").join(&opts.branch);
+    fs::create_dir_all(&branch_dir).map_err(io_err)?;
+    let head_toml_path = branch_dir.join("head.toml");
+    let head_manifest = HeadManifest {
+        branch: opts.branch.clone(),
         updated_at: format_utc_rfc3339_now(),
         latest_tree: tree_hash.clone(),
-        sequence,
         tree_sha256: tree_sha256.clone(),
     };
-    let channel_toml = toml::to_string_pretty(&channel_manifest)
-        .map_err(|e| StraylightError::TransactionFailed(format!("TOML encode error: {}", e)))?;
-    fs::write(&channel_toml_path, channel_toml.as_bytes()).map_err(io_err)?;
+    write_toml_atomic(&head_toml_path, &head_manifest)
+        .map_err(StraylightError::TransactionFailed)?;
+    let head_toml = fs::read(&head_toml_path).map_err(io_err)?;
 
     let mut signed = false;
     if let Some(key_path) = &opts.signing_key {
@@ -693,10 +935,10 @@ pub fn generate_repo(opts: &GenerateRepoOptions) -> Result<GenerateRepoResult, S
             format!("{}\n", tree_sig),
         )
         .map_err(io_err)?;
-        let channel_sig = sign_manifest_bytes(DOMAIN_CHANNEL_V1, channel_toml.as_bytes(), &sk);
+        let head_sig = sign_manifest_bytes(DOMAIN_HEAD_V1, &head_toml, &sk);
         fs::write(
-            opts.output_dir.join("channel.toml.sig"),
-            format!("{}\n", channel_sig),
+            branch_dir.join("head.toml.sig"),
+            format!("{}\n", head_sig),
         )
         .map_err(io_err)?;
         signed = true;
@@ -705,11 +947,12 @@ pub fn generate_repo(opts: &GenerateRepoOptions) -> Result<GenerateRepoResult, S
     Ok(GenerateRepoResult {
         tree_hash,
         tree_sha256,
-        sequence,
-        channel: opts.channel.clone(),
+        branch: opts.branch.clone(),
         packages_count: tree_manifest.packages.len(),
         signed,
         output_dir: opts.output_dir.clone(),
+        head_path: head_toml_path,
+        tree_path: tree_toml_path,
     })
 }
 
@@ -818,25 +1061,27 @@ packages = ["openssh"]
         // Generate unsigned first, then sign via sign_repo_dir
         let res1 = generate_repo(&GenerateRepoOptions {
             packages_dir: packages_dir.clone(),
-            tarballs_dir: tarballs_dir.clone(),
+            tarballs_dir: Some(tarballs_dir.clone()),
             profiles_path: profiles_path.clone(),
             output_dir: output_dir.clone(),
-            channel: "stable".to_string(),
+            branch: "main".to_string(),
             copy_artifacts: true,
             signing_key: None,
-            sequence: None,
+            base_tree: None,
+            add_tarballs: vec![],
         })
         .unwrap();
-        assert_eq!(res1.sequence, 1);
         assert!(!res1.signed);
         assert_eq!(res1.packages_count, 2);
+        assert_eq!(res1.branch, "main");
 
         let sign_res = sign_repo_dir(&output_dir, &kp.secret_key_path).unwrap();
         assert_eq!(sign_res.tree_sig_paths.len(), 1);
+        assert_eq!(sign_res.head_sig_paths.len(), 1);
 
-        let ch_bytes = fs::read(output_dir.join("channel.toml")).unwrap();
-        let ch_sig = fs::read_to_string(&sign_res.channel_sig_path).unwrap();
-        verify_manifest_signature_with_domain(DOMAIN_CHANNEL_V1, &ch_bytes, &ch_sig, &[vk])
+        let head_bytes = fs::read(output_dir.join("branches/main/head.toml")).unwrap();
+        let head_sig = fs::read_to_string(&sign_res.head_sig_paths[0]).unwrap();
+        verify_manifest_signature_with_domain(DOMAIN_HEAD_V1, &head_bytes, &head_sig, &[vk])
             .unwrap();
 
         let tree_bytes = fs::read(
@@ -849,19 +1094,19 @@ packages = ["openssh"]
         verify_manifest_signature_with_domain(DOMAIN_TREE_V1, &tree_bytes, &tree_sig, &[vk])
             .unwrap();
 
-        // Second generation auto-increments sequence and signs inline
+        // Second generation signs inline and produces objects/tgz/<sha256>.tar.gz
         let res2 = generate_repo(&GenerateRepoOptions {
-            packages_dir,
-            tarballs_dir,
-            profiles_path,
+            packages_dir: packages_dir.clone(),
+            tarballs_dir: Some(tarballs_dir),
+            profiles_path: profiles_path.clone(),
             output_dir: output_dir.clone(),
-            channel: "stable".to_string(),
+            branch: "main".to_string(),
             copy_artifacts: true,
-            signing_key: Some(kp.secret_key_path),
-            sequence: None,
+            signing_key: Some(kp.secret_key_path.clone()),
+            base_tree: None,
+            add_tarballs: vec![],
         })
         .unwrap();
-        assert_eq!(res2.sequence, 2);
         assert!(res2.signed);
         assert_eq!(res2.tree_hash, res1.tree_hash);
 
@@ -874,8 +1119,113 @@ packages = ["openssh"]
             .unwrap(),
         )
         .unwrap();
-        assert!(parsed_tree.packages.contains_key("libstdc++"));
+        let lib_rec = &parsed_tree.packages["libstdc++"];
+        assert!(
+            lib_rec
+                .tarball
+                .as_deref()
+                .unwrap()
+                .starts_with("objects/tgz/")
+        );
+        assert!(
+            output_dir
+                .join(lib_rec.tarball.as_deref().unwrap())
+                .is_file()
+        );
         assert_eq!(compute_merkle_tree_hash(&parsed_tree), res2.tree_hash);
+
+        // Delta generation with --base-tree and --add-tarball inherits unchanged musl/libstdc++
+        let extra_tb = tmp.path().join("musl-1.2.6-new.tar.gz");
+        {
+            let f = fs::File::create(&extra_tb).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+            let mut tb = tar::Builder::new(enc);
+            let man = b"[package]\nname = \"musl\"\nversion = \"1.2.7\"\n";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(man.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            tb.append_data(&mut h, "meta/package.manifest", &man[..])
+                .unwrap();
+            let prov = b"pkg = \"musl\"\nversion = \"1.2.7\"\nrecipe_sha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nsrc_commit = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n";
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_size(prov.len() as u64);
+            h2.set_mode(0o644);
+            h2.set_cksum();
+            tb.append_data(&mut h2, "meta/build.toml", &prov[..])
+                .unwrap();
+            tb.finish().unwrap();
+        }
+        let res_pr = generate_repo(&GenerateRepoOptions {
+            packages_dir,
+            tarballs_dir: None,
+            profiles_path,
+            output_dir: output_dir.clone(),
+            branch: "pr-142".to_string(),
+            copy_artifacts: true,
+            signing_key: Some(kp.secret_key_path),
+            base_tree: Some(res2.tree_path),
+            add_tarballs: vec![extra_tb],
+        })
+        .unwrap();
+        let pr_tree: RepoTreeManifest =
+            load_toml(&output_dir.join("trees").join(format!("{}.toml", res_pr.tree_hash))).unwrap();
+        assert_eq!(pr_tree.packages["musl"].version, "1.2.7");
+        assert_eq!(
+            pr_tree.packages["musl"].src_commit.as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert_eq!(pr_tree.packages["libstdc++"].version, "14.2.0");
+    }
+
+    #[test]
+    fn test_compute_recipe_sha256_deterministic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg_dir = tmp.path().join("zlib");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("package.manifest"),
+            "[package]\nname = \"zlib\"\nversion = \"1.3.1\"\n\n[[sources]]\nfile = \"fix.patch\"\n",
+        )
+        .unwrap();
+        fs::write(pkg_dir.join("package.justfile"), "build:\n    true\n").unwrap();
+        fs::write(pkg_dir.join("fix.patch"), b"diff --git a b\n").unwrap();
+
+        let h1 = compute_recipe_sha256(&pkg_dir).unwrap();
+        assert_eq!(h1.len(), 64);
+        assert_eq!(h1, compute_recipe_sha256(&pkg_dir).unwrap());
+        fs::write(pkg_dir.join("fix.patch"), b"diff --git a c\n").unwrap();
+        assert_ne!(h1, compute_recipe_sha256(&pkg_dir).unwrap());
+    }
+
+    #[test]
+    fn test_compute_recipe_sha256_nested_dir_matches_os_walk_format() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg_dir = tmp.path().join("nestedpkg");
+        fs::create_dir_all(pkg_dir.join("files/sub")).unwrap();
+        fs::write(
+            pkg_dir.join("package.manifest"),
+            "[package]\nname = \"nestedpkg\"\nversion = \"1.0.0\"\n\n[[sources]]\nfile = \"files\"\n",
+        )
+        .unwrap();
+        fs::write(pkg_dir.join("files/a.txt"), b"hello").unwrap();
+        fs::write(pkg_dir.join("files/sub/b.txt"), b"world").unwrap();
+
+        let rust_hash = compute_recipe_sha256(&pkg_dir).unwrap();
+
+        // Manually compute exact Python os.walk byte sequence (single \0DIR\0 for top-level "files")
+        let mut h = Sha256::new();
+        let manifest_bytes = fs::read(pkg_dir.join("package.manifest")).unwrap();
+        h.update(b"package.manifest\0");
+        h.update(manifest_bytes.len().to_string().as_bytes());
+        h.update(b"\0");
+        h.update(&manifest_bytes);
+        h.update(b"files\0DIR\0");
+        h.update(b"files/a.txt\x005\x00hello");
+        h.update(b"files/sub/b.txt\x005\x00world");
+        let expected = encode_hex(&h.finalize());
+
+        assert_eq!(rust_hash, expected);
     }
 
     #[test]

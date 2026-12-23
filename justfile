@@ -13,9 +13,10 @@ build:
     cargo build --release --bins
     mkdir -p "{{root_build}}"
     sudo chown "$(id -u):$(id -g)" "{{root_build}}" 2>/dev/null || true
-    rm -f "{{root_build}}/straylight" "{{root_build}}/straylightd"
+    rm -f "{{root_build}}/straylight" "{{root_build}}/straylightd" "{{root_build}}/straylight-registry"
     cp target/release/straylight "{{root_build}}/straylight"
     cp target/release/straylightd "{{root_build}}/straylightd"
+    cp target/release/straylight-registry "{{root_build}}/straylight-registry"
     @echo "=== [straylight] Packaging deterministic source tarball ==="
     tar \
         --exclude='.git' \
@@ -44,4 +45,4 @@ clean:
     @echo "=== [straylight] Purging Cargo target and build cache ==="
     cargo clean
     rm -rf .straylight
-    rm -f "{{root_build}}/straylight"
+    rm -f "{{root_build}}/straylight" "{{root_build}}/straylightd" "{{root_build}}/straylight-registry"

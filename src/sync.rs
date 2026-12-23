@@ -7,9 +7,9 @@ use crate::install::{
     apply_package_tarball, compute_sha256_of_file, create_unique_temp_file, remove_package,
     validate_pkg_name, write_atomic_bytes,
 };
-use crate::repo::{RepoClient, RepoSecurityPolicy};
+use crate::repo::{RepoClient, RepoSecurityPolicy, validate_branch_name};
 use crate::schema::{
-    DesiredConfig, InstalledPackage, InstalledTree, RepoPackage, ReposConfig, SyncStateWal,
+    DesiredConfig, InstalledPackage, InstalledState, RepoPackage, ReposConfig, SyncStateWal,
     load_toml, load_toml_or_default, write_toml_atomic,
 };
 use crate::triggers::run_matching_triggers;
@@ -25,7 +25,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct SyncPaths {
     pub packages_toml: PathBuf,
     pub repos_toml: PathBuf,
-    pub tree_toml: PathBuf,
+    pub state_toml: PathBuf,
     pub cache_dir: PathBuf,
     pub sync_state_wal: PathBuf,
     pub boot_uki_dir: PathBuf,
@@ -37,8 +37,8 @@ impl SyncPaths {
     pub fn system_defaults() -> Self {
         Self {
             packages_toml: PathBuf::from("/etc/freeside/packages.toml"),
-            repos_toml: PathBuf::from("/usr/lib/freeside/repos.toml"),
-            tree_toml: PathBuf::from("/usr/lib/freeside/tree.toml"),
+            repos_toml: PathBuf::from("/etc/freeside/repos.toml"),
+            state_toml: PathBuf::from("/usr/lib/freeside/state.toml"),
             cache_dir: PathBuf::from("/var/cache/straylight/packages"),
             sync_state_wal: PathBuf::from("/var/lib/freeside/sync-state.toml"),
             boot_uki_dir: PathBuf::from("/boot/EFI/freeside"),
@@ -53,7 +53,7 @@ pub trait SystemBackend {
     fn default_subvolume(&self) -> Result<String, String> {
         self.active_subvolume()
     }
-    fn read_generation_tree(&self, _gen_name: &str) -> Result<Option<InstalledTree>, String> {
+    fn read_generation_state(&self, _gen_name: &str) -> Result<Option<InstalledState>, String> {
         Ok(None)
     }
     fn list_generations(&self) -> Result<Vec<String>, String>;
@@ -111,17 +111,17 @@ impl SystemBackend for LiveBtrfsBackend {
         Ok(guard.default_subvolume().unwrap_or(active))
     }
 
-    fn read_generation_tree(&self, gen_name: &str) -> Result<Option<InstalledTree>, String> {
+    fn read_generation_state(&self, gen_name: &str) -> Result<Option<InstalledState>, String> {
         let (device, _) = Self::mount_info()?;
         let guard = BtrfsPoolGuard::mount(&device, &self.pool_mount_path)?;
-        let tree_path = guard
+        let state_path = guard
             .path()
             .join(gen_name)
-            .join("usr/lib/freeside/tree.toml");
-        if !tree_path.exists() {
+            .join("usr/lib/freeside/state.toml");
+        if !state_path.exists() {
             return Ok(None);
         }
-        load_toml(&tree_path).map(Some)
+        load_toml(&state_path).map(Some)
     }
 
     fn list_generations(&self) -> Result<Vec<String>, String> {
@@ -456,49 +456,65 @@ impl<B: SystemBackend> SyncEngine<B> {
     fn resolve_repo(
         &self,
         desired: &DesiredConfig,
-    ) -> Result<(String, RepoSecurityPolicy), StraylightError> {
-        let repos_cfg: Option<ReposConfig> = if self.paths.repos_toml.exists() {
-            Some(load_toml(&self.paths.repos_toml).map_err(StraylightError::TransactionFailed)?)
+    ) -> Result<(String, String, RepoSecurityPolicy), StraylightError> {
+        let repos_cfg: ReposConfig = if self.paths.repos_toml.exists() {
+            let cfg: ReposConfig =
+                load_toml(&self.paths.repos_toml).map_err(StraylightError::TransactionFailed)?;
+            cfg.validate().map_err(StraylightError::InvalidInput)?;
+            cfg
         } else {
-            None
+            return Err(StraylightError::TransactionFailed(format!(
+                "Missing {}",
+                self.paths.repos_toml.display()
+            )));
         };
-        let policy = repos_cfg
-            .as_ref()
-            .map(|r| {
-                let mut pol = RepoSecurityPolicy {
-                    public_key_hex: r.default.public_key.clone(),
-                    allow_unsigned: r.default.allow_unsigned,
-                    allow_insecure_http: r.default.allow_insecure_http,
-                    ..RepoSecurityPolicy::default()
-                };
-                if let Some(kd) = &r.default.keys_dir {
-                    pol.keys_dirs = vec![PathBuf::from(kd)];
-                }
-                pol
-            })
-            .unwrap_or_default();
+
+        let default_entry = repos_cfg.default_repo().ok_or_else(|| {
+            StraylightError::InvalidInput(format!(
+                "Missing [repos.default] in {}",
+                self.paths.repos_toml.display()
+            ))
+        })?;
+
+        let branch = desired
+            .system
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_entry.branch.as_str())
+            .to_string();
+        validate_branch_name(&branch)?;
+
+        let policy = RepoSecurityPolicy::for_repo("default", default_entry);
 
         if let Some(repo) = desired
             .system
             .repo
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            return Ok((repo.to_string(), policy));
+            return Ok((repo.to_string(), branch, policy));
         }
 
-        let repos = repos_cfg.ok_or_else(|| {
-            StraylightError::TransactionFailed(format!(
-                "Missing {}",
-                self.paths.repos_toml.display()
-            ))
-        })?;
-        Ok((repos.default.url, policy))
+        let bin_url = default_entry
+            .bin_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                StraylightError::InvalidInput(
+                    "Repository 'default' has no bin_url configured".to_string(),
+                )
+            })?
+            .to_string();
+        Ok((bin_url, branch, policy))
     }
 
-    fn load_effective_installed_tree(
+    fn load_effective_installed_state(
         &self,
-    ) -> Result<(String, String, InstalledTree), StraylightError> {
+    ) -> Result<(String, String, InstalledState), StraylightError> {
         let active = self
             .backend
             .active_subvolume()
@@ -509,11 +525,11 @@ impl<B: SystemBackend> SyncEngine<B> {
             .unwrap_or_else(|_| active.clone());
 
         if default_subvol != active
-            && let Ok(Some(staged_tree)) = self.backend.read_generation_tree(&default_subvol)
+            && let Ok(Some(staged_state)) = self.backend.read_generation_state(&default_subvol)
         {
-            return Ok((active, default_subvol, staged_tree));
+            return Ok((active, default_subvol, staged_state));
         }
-        let installed: InstalledTree = load_toml_or_default(&self.paths.tree_toml)
+        let installed: InstalledState = load_toml_or_default(&self.paths.state_toml)
             .map_err(StraylightError::TransactionFailed)?;
         Ok((active, default_subvol, installed))
     }
@@ -522,7 +538,7 @@ impl<B: SystemBackend> SyncEngine<B> {
         let desired: DesiredConfig = load_toml_or_default(&self.paths.packages_toml)
             .map_err(StraylightError::TransactionFailed)?;
         let (active_subvolume, _default_subvol, installed) =
-            self.load_effective_installed_tree()?;
+            self.load_effective_installed_state()?;
 
         let pinned_tree = desired
             .system
@@ -530,7 +546,25 @@ impl<B: SystemBackend> SyncEngine<B> {
             .clone()
             .filter(|t| !t.trim().is_empty() && t != "latest");
 
+        let desired_branch = desired
+            .system
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                load_toml::<ReposConfig>(&self.paths.repos_toml)
+                    .ok()
+                    .and_then(|r| r.default_repo().map(|d| d.branch.clone()))
+            })
+            .unwrap_or_else(|| "main".to_string());
+
         let mut drift_detected = installed.profile != desired.system.profile;
+        if !installed.tree.is_empty() && pinned_tree.is_none() && installed.branch != desired_branch
+        {
+            drift_detected = true;
+        }
         if let Some(pin) = &pinned_tree
             && &installed.tree != pin
         {
@@ -822,8 +856,18 @@ impl<B: SystemBackend> SyncEngine<B> {
             desired.packages.apps = set.into_iter().collect();
         }
 
-        let (_active_subvol, base_subvol, installed) = self.load_effective_installed_tree()?;
-        let (repo_url, repo_policy) = self.resolve_repo(&desired)?;
+        let (_active_subvol, base_subvol, installed) = self.load_effective_installed_state()?;
+        for app in &desired.packages.apps {
+            if let Some((repo_ns, _)) = app.split_once('/')
+                && repo_ns != "default"
+            {
+                return Err(StraylightError::InvalidInput(format!(
+                    "Multi-repository runtime sync for '{}' is deferred; only default packages are supported",
+                    app
+                )));
+            }
+        }
+        let (repo_url, target_branch, repo_policy) = self.resolve_repo(&desired)?;
         let client = RepoClient::new(&repo_url, repo_policy)?;
 
         let pinned_tree = desired
@@ -832,34 +876,29 @@ impl<B: SystemBackend> SyncEngine<B> {
             .clone()
             .filter(|t| !t.trim().is_empty() && t != "latest");
 
-        let (target_tree_hash, expected_tree_sha256, target_channel_sequence) =
-            if let Some(pin) = pinned_tree {
-                validate_tree_hash(&pin)?;
-                (pin, None, installed.channel_sequence)
+        let (target_tree_hash, expected_tree_sha256, is_pinned) = if let Some(pin) = pinned_tree {
+            validate_tree_hash(&pin)?;
+            (pin, None, true)
+        } else {
+            let head = client.fetch_head(&target_branch)?;
+            validate_tree_hash(&head.latest_tree)?;
+            let tsha = if head.tree_sha256.is_empty() {
+                None
             } else {
-                let channel = client.fetch_channel()?;
-                validate_tree_hash(&channel.latest_tree)?;
-                if channel.sequence < installed.channel_sequence {
-                    return Err(StraylightError::Integrity(format!(
-                        "Channel rollback rejected: remote sequence {} < installed sequence {}",
-                        channel.sequence, installed.channel_sequence
-                    )));
-                }
-                let tsha = if channel.tree_sha256.is_empty() {
-                    None
-                } else {
-                    Some(channel.tree_sha256)
-                };
-                (channel.latest_tree, tsha, channel.sequence)
+                Some(head.tree_sha256)
             };
+            (head.latest_tree, tsha, false)
+        };
 
-        // Fast-path Merkle root check: if tree and profile match and apps are present
+        // Fast-path Merkle root check: if branch (when unpinned), tree, and profile match and apps are present
         let apps_present = desired
             .packages
             .apps
             .iter()
             .all(|a| installed.packages.contains_key(a));
+        let branch_matches = is_pinned || installed.branch == target_branch;
         if !installed.tree.is_empty()
+            && branch_matches
             && installed.tree == target_tree_hash
             && installed.profile == desired.system.profile
             && apps_present
@@ -1168,7 +1207,7 @@ impl<B: SystemBackend> SyncEngine<B> {
         let _ran_triggers = run_matching_triggers(&staging_root, &touched_paths)
             .map_err(StraylightError::TransactionFailed)?;
 
-        // Build new tree.toml inside staging generation
+        // Build new state.toml inside staging generation
         let mut new_packages = BTreeMap::new();
         for pkg_name in &target_set {
             if let Some(local_entry) = desired.packages.local.get(pkg_name) {
@@ -1199,17 +1238,17 @@ impl<B: SystemBackend> SyncEngine<B> {
             .iter()
             .map(|(k, v)| (k.clone(), v.sha256.clone()))
             .collect();
-        let new_tree = InstalledTree {
+        let new_state = InstalledState {
+            branch: target_branch,
             tree: target_tree_hash.clone(),
             profile: desired.system.profile.clone(),
             synced_at: utc_timestamp_now(),
-            channel_sequence: target_channel_sequence,
             desired_apps: desired_apps_sorted,
             local_overrides: local_overrides_map,
             packages: new_packages,
         };
-        let staging_tree_path = staging_root.join("usr/lib/freeside/tree.toml");
-        write_toml_atomic(&staging_tree_path, &new_tree)
+        let staging_state_path = staging_root.join("usr/lib/freeside/state.toml");
+        write_toml_atomic(&staging_state_path, &new_state)
             .map_err(StraylightError::TransactionFailed)?;
 
         // Stage deduplicated UKI from @rootfs.next/usr/lib/kernel/uki-*.efi -> /boot/EFI/freeside/
@@ -1343,11 +1382,11 @@ mod tests {
             Ok(self.default_subvol.clone())
         }
 
-        fn read_generation_tree(&self, gen_name: &str) -> Result<Option<InstalledTree>, String> {
+        fn read_generation_state(&self, gen_name: &str) -> Result<Option<InstalledState>, String> {
             let p = self
                 .pool_dir
                 .join(gen_name)
-                .join("usr/lib/freeside/tree.toml");
+                .join("usr/lib/freeside/state.toml");
             if !p.exists() {
                 return Ok(None);
             }
@@ -1522,8 +1561,8 @@ mod tests {
 
         let paths = SyncPaths {
             packages_toml: dir.join("etc/freeside/packages.toml"),
-            repos_toml: dir.join("usr/lib/freeside/repos.toml"),
-            tree_toml: pool_dir.join("@rootfs_gen0/usr/lib/freeside/tree.toml"),
+            repos_toml: dir.join("etc/freeside/repos.toml"),
+            state_toml: pool_dir.join("@rootfs_gen0/usr/lib/freeside/state.toml"),
             cache_dir: dir.join("var/cache/straylight/packages"),
             sync_state_wal: dir.join("var/lib/freeside/sync-state.toml"),
             boot_uki_dir: dir.join("boot/EFI/freeside"),
@@ -1546,7 +1585,7 @@ mod tests {
         )
         .unwrap();
 
-        // Write initial gen0 tree.toml
+        // Write initial gen0 state.toml
         let mut gen0_pkgs = BTreeMap::new();
         gen0_pkgs.insert(
             "freeside-installer".to_string(),
@@ -1563,12 +1602,12 @@ mod tests {
             },
         );
         write_toml_atomic(
-            &paths.tree_toml,
-            &InstalledTree {
+            &paths.state_toml,
+            &InstalledState {
+                branch: "main".to_string(),
                 tree: "tree0000".to_string(),
                 profile: "core".to_string(),
                 synced_at: "0".to_string(),
-                channel_sequence: 0,
                 desired_apps: vec![],
                 local_overrides: BTreeMap::new(),
                 packages: gen0_pkgs,
@@ -1590,24 +1629,30 @@ mod tests {
             },
         );
         let mut pkgs_map = BTreeMap::new();
+        let core_rel = format!("objects/tgz/{}.tar.gz", core_v2_sha);
+        let new_rel = format!("objects/tgz/{}.tar.gz", new_sha);
         pkgs_map.insert(
             "corepkg".to_string(),
             RepoPackage {
                 version: "2.0.0".to_string(),
-                tarball: Some("packages/corepkg-2.0.0-1.tar.gz".to_string()),
+                tarball: Some(core_rel.clone()),
                 sha256: core_v2_sha.clone(),
                 size: Some(core_v2_tb.len() as u64),
                 caidx: None,
+                src_commit: None,
+                recipe_sha256: None,
             },
         );
         pkgs_map.insert(
             "newpkg".to_string(),
             RepoPackage {
                 version: "1.0.0".to_string(),
-                tarball: Some("packages/newpkg-1.0.0-1.tar.gz".to_string()),
+                tarball: Some(new_rel.clone()),
                 sha256: new_sha.clone(),
                 size: Some(new_tb.len() as u64),
                 caidx: None,
+                src_commit: None,
+                recipe_sha256: None,
             },
         );
         let mut tree_manifest_obj = RepoTreeManifest {
@@ -1619,38 +1664,40 @@ mod tests {
         tree_manifest_obj.tree = tree_hash.clone();
         let tree_toml = toml::to_string_pretty(&tree_manifest_obj).unwrap();
         let tree_sha256 = format!("{:x}", Sha256::digest(tree_toml.as_bytes()));
-        let channel_toml = format!(
-            "channel = \"stable\"\nupdated_at = \"2026-12-16T00:00:00Z\"\nlatest_tree = \"{}\"\nsequence = 1\ntree_sha256 = \"{}\"\n",
+        let head_toml = format!(
+            "branch = \"main\"\nupdated_at = \"2026-12-16T00:00:00Z\"\nlatest_tree = \"{}\"\ntree_sha256 = \"{}\"\n",
             tree_hash, tree_sha256
         );
 
         let mut routes = HashMap::new();
-        routes.insert("/channel.toml".to_string(), channel_toml.into_bytes());
+        routes.insert("/branches/main/head.toml".to_string(), head_toml.into_bytes());
         routes.insert(format!("/trees/{}.toml", tree_hash), tree_toml.into_bytes());
-        routes.insert("/packages/corepkg-2.0.0-1.tar.gz".to_string(), core_v2_tb);
-        routes.insert("/packages/newpkg-1.0.0-1.tar.gz".to_string(), new_tb);
+        routes.insert(format!("/{}", core_rel), core_v2_tb);
+        routes.insert(format!("/{}", new_rel), new_tb);
 
         let (repo_url, stop, handle) = spawn_mock_http(routes);
 
-        write_toml_atomic(
-            &paths.repos_toml,
-            &ReposConfig {
-                default: RepoEntry {
-                    channel: "stable".to_string(),
-                    url: repo_url,
-                    public_key: None,
-                    keys_dir: Some(dir.join("empty_keys").to_string_lossy().to_string()),
-                    allow_unsigned: true,
-                    allow_insecure_http: true,
-                },
+        let mut repos_map = BTreeMap::new();
+        repos_map.insert(
+            "default".to_string(),
+            RepoEntry {
+                branch: "main".to_string(),
+                src_url: Some("https://github.com/freeside-os/packages.git".to_string()),
+                bin_url: Some(repo_url),
+                binary_only: false,
+                public_key: None,
+                keys_dir: Some(dir.join("empty_keys").to_string_lossy().to_string()),
+                allow_unsigned: true,
+                allow_insecure_http: true,
             },
-        )
-        .unwrap();
+        );
+        write_toml_atomic(&paths.repos_toml, &ReposConfig { repos: repos_map }).unwrap();
         write_toml_atomic(
             &paths.packages_toml,
             &DesiredConfig {
                 system: SystemConfig {
                     profile: "dev".to_string(),
+                    branch: None,
                     tree: None,
                     repo: None,
                 },
@@ -1695,10 +1742,11 @@ mod tests {
             fs::read_to_string(gen1_root.join("usr/bin/newpkg")).unwrap(),
             "new-bin"
         );
-        let written_tree: InstalledTree =
-            load_toml(&gen1_root.join("usr/lib/freeside/tree.toml")).unwrap();
-        assert_eq!(written_tree.tree, tree_hash);
-        assert_eq!(written_tree.profile, "dev");
+        let written_state: InstalledState =
+            load_toml(&gen1_root.join("usr/lib/freeside/state.toml")).unwrap();
+        assert_eq!(written_state.branch, "main");
+        assert_eq!(written_state.tree, tree_hash);
+        assert_eq!(written_state.profile, "dev");
 
         // Verify UKI staged to /boot/EFI/freeside/uki-7.1.3.efi and Type #1 entry written
         assert!(paths.boot_uki_dir.join("uki-7.1.3.efi").exists());
@@ -1751,8 +1799,8 @@ mod tests {
 
         let paths = SyncPaths {
             packages_toml: dir.join("etc/freeside/packages.toml"),
-            repos_toml: dir.join("usr/lib/freeside/repos.toml"),
-            tree_toml: dir.join("usr/lib/freeside/tree.toml"),
+            repos_toml: dir.join("etc/freeside/repos.toml"),
+            state_toml: dir.join("usr/lib/freeside/state.toml"),
             cache_dir: dir.join("var/cache/straylight/packages"),
             sync_state_wal: dir.join("var/lib/freeside/sync-state.toml"),
             boot_uki_dir: dir.join("boot/EFI/freeside"),
@@ -1814,8 +1862,8 @@ mod tests {
 
         let paths = SyncPaths {
             packages_toml: dir.join("etc/freeside/packages.toml"),
-            repos_toml: dir.join("usr/lib/freeside/repos.toml"),
-            tree_toml: dir.join("usr/lib/freeside/tree.toml"),
+            repos_toml: dir.join("etc/freeside/repos.toml"),
+            state_toml: dir.join("usr/lib/freeside/state.toml"),
             cache_dir: dir.join("var/cache/straylight/packages"),
             sync_state_wal: dir.join("var/lib/freeside/sync-state.toml"),
             boot_uki_dir: dir.join("boot/EFI/freeside"),
@@ -1861,8 +1909,8 @@ mod tests {
 
         let paths = SyncPaths {
             packages_toml: dir.join("etc/freeside/packages.toml"),
-            repos_toml: dir.join("usr/lib/freeside/repos.toml"),
-            tree_toml: dir.join("usr/lib/freeside/tree.toml"),
+            repos_toml: dir.join("etc/freeside/repos.toml"),
+            state_toml: dir.join("usr/lib/freeside/state.toml"),
             cache_dir: dir.join("var/cache/straylight/packages"),
             sync_state_wal: dir.join("var/lib/freeside/sync-state.toml"),
             boot_uki_dir: dir.join("boot/EFI/freeside"),
@@ -1893,10 +1941,12 @@ mod tests {
             "pkg".to_string(),
             RepoPackage {
                 version: "1.0.0".to_string(),
-                tarball: Some("packages/pkg-1.0.0-1.tar.gz".to_string()),
+                tarball: Some("objects/tgz/abcd.tar.gz".to_string()),
                 sha256: "abcd".to_string(),
                 size: Some(4),
                 caidx: None,
+                src_commit: None,
+                recipe_sha256: None,
             },
         );
         let mut tree_manifest_obj = RepoTreeManifest {
@@ -1908,34 +1958,36 @@ mod tests {
         tree_manifest_obj.tree = tree_hash.clone();
         let tree_toml = toml::to_string_pretty(&tree_manifest_obj).unwrap();
         let tree_sha256 = format!("{:x}", Sha256::digest(tree_toml.as_bytes()));
-        let channel_toml = format!(
-            "channel = \"stable\"\nupdated_at = \"2026-12-16T00:00:00Z\"\nlatest_tree = \"{}\"\nsequence = 1\ntree_sha256 = \"{}\"\n",
+        let head_toml = format!(
+            "branch = \"main\"\nupdated_at = \"2026-12-16T00:00:00Z\"\nlatest_tree = \"{}\"\ntree_sha256 = \"{}\"\n",
             tree_hash, tree_sha256
         );
         let mut routes = HashMap::new();
-        routes.insert("/channel.toml".to_string(), channel_toml.into_bytes());
+        routes.insert("/branches/main/head.toml".to_string(), head_toml.into_bytes());
         routes.insert(format!("/trees/{}.toml", tree_hash), tree_toml.into_bytes());
         let (repo_url, stop, handle) = spawn_mock_http(routes);
 
-        write_toml_atomic(
-            &paths.repos_toml,
-            &ReposConfig {
-                default: RepoEntry {
-                    channel: "stable".to_string(),
-                    url: repo_url,
-                    public_key: None,
-                    keys_dir: Some(dir.join("empty_keys").to_string_lossy().to_string()),
-                    allow_unsigned: true,
-                    allow_insecure_http: true,
-                },
+        let mut repos_map = BTreeMap::new();
+        repos_map.insert(
+            "default".to_string(),
+            RepoEntry {
+                branch: "main".to_string(),
+                src_url: Some("https://github.com/freeside-os/packages.git".to_string()),
+                bin_url: Some(repo_url),
+                binary_only: false,
+                public_key: None,
+                keys_dir: Some(dir.join("empty_keys").to_string_lossy().to_string()),
+                allow_unsigned: true,
+                allow_insecure_http: true,
             },
-        )
-        .unwrap();
+        );
+        write_toml_atomic(&paths.repos_toml, &ReposConfig { repos: repos_map }).unwrap();
         write_toml_atomic(
             &paths.packages_toml,
             &DesiredConfig {
                 system: SystemConfig {
                     profile: "core".to_string(),
+                    branch: None,
                     tree: None,
                     repo: None,
                 },
@@ -1996,8 +2048,8 @@ mod tests {
         let backend = MockBackend::new(pool_dir.clone(), "@rootfs_gen0");
         let paths = SyncPaths {
             packages_toml: dir.join("etc/freeside/packages.toml"),
-            repos_toml: dir.join("usr/lib/freeside/repos.toml"),
-            tree_toml: pool_dir.join("@rootfs_gen0/usr/lib/freeside/tree.toml"),
+            repos_toml: dir.join("etc/freeside/repos.toml"),
+            state_toml: pool_dir.join("@rootfs_gen0/usr/lib/freeside/state.toml"),
             cache_dir: dir.join("var/cache/straylight/packages"),
             sync_state_wal: dir.join("var/lib/freeside/sync-state.toml"),
             boot_uki_dir: dir.join("boot/EFI/freeside"),
@@ -2025,14 +2077,17 @@ mod tests {
             },
         );
         let mut pkgs_map = BTreeMap::new();
+        let up_rel = format!("objects/tgz/{}.tar.gz", upstream_sha);
         pkgs_map.insert(
             "corepkg".to_string(),
             RepoPackage {
                 version: "1.0.0".to_string(),
-                tarball: Some("packages/corepkg-1.0.0-1.tar.gz".to_string()),
+                tarball: Some(up_rel.clone()),
                 sha256: upstream_sha,
                 size: Some(upstream_tb.len() as u64),
                 caidx: None,
+                src_commit: None,
+                recipe_sha256: None,
             },
         );
         let mut tree_obj = RepoTreeManifest {
@@ -2044,30 +2099,31 @@ mod tests {
         tree_obj.tree = tree_hash.clone();
         let tree_toml = toml::to_string_pretty(&tree_obj).unwrap();
         let tree_sha256 = format!("{:x}", Sha256::digest(tree_toml.as_bytes()));
-        let channel_toml = format!(
-            "channel = \"stable\"\nupdated_at = \"2026-12-16T00:00:00Z\"\nlatest_tree = \"{}\"\nsequence = 1\ntree_sha256 = \"{}\"\n",
+        let head_toml = format!(
+            "branch = \"main\"\nupdated_at = \"2026-12-16T00:00:00Z\"\nlatest_tree = \"{}\"\ntree_sha256 = \"{}\"\n",
             tree_hash, tree_sha256
         );
         let mut routes = HashMap::new();
-        routes.insert("/channel.toml".to_string(), channel_toml.into_bytes());
+        routes.insert("/branches/main/head.toml".to_string(), head_toml.into_bytes());
         routes.insert(format!("/trees/{}.toml", tree_hash), tree_toml.into_bytes());
-        routes.insert("/packages/corepkg-1.0.0-1.tar.gz".to_string(), upstream_tb);
+        routes.insert(format!("/{}", up_rel), upstream_tb);
         let (repo_url, stop, handle) = spawn_mock_http(routes);
 
-        write_toml_atomic(
-            &paths.repos_toml,
-            &ReposConfig {
-                default: RepoEntry {
-                    channel: "stable".to_string(),
-                    url: repo_url,
-                    public_key: None,
-                    keys_dir: Some(dir.join("empty_keys").to_string_lossy().to_string()),
-                    allow_unsigned: true,
-                    allow_insecure_http: true,
-                },
+        let mut repos_map = BTreeMap::new();
+        repos_map.insert(
+            "default".to_string(),
+            RepoEntry {
+                branch: "main".to_string(),
+                src_url: Some("https://github.com/freeside-os/packages.git".to_string()),
+                bin_url: Some(repo_url),
+                binary_only: false,
+                public_key: None,
+                keys_dir: Some(dir.join("empty_keys").to_string_lossy().to_string()),
+                allow_unsigned: true,
+                allow_insecure_http: true,
             },
-        )
-        .unwrap();
+        );
+        write_toml_atomic(&paths.repos_toml, &ReposConfig { repos: repos_map }).unwrap();
 
         let mut local_map = BTreeMap::new();
         local_map.insert(
@@ -2083,6 +2139,7 @@ mod tests {
             &DesiredConfig {
                 system: SystemConfig {
                     profile: "core".to_string(),
+                    branch: None,
                     tree: None,
                     repo: None,
                 },
@@ -2157,5 +2214,280 @@ mod tests {
             "options    {} rootflags=subvol=@rootfs_gen0\n",
             DEFAULT_KERNEL_CMDLINE
         )));
+    }
+
+    #[test]
+    fn test_switch_branches_main_and_pr_without_rollback_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let pool_dir = dir.join("pool");
+        let backend = MockBackend::new(pool_dir.clone(), "@rootfs_gen0");
+        let paths = SyncPaths {
+            packages_toml: dir.join("etc/freeside/packages.toml"),
+            repos_toml: dir.join("etc/freeside/repos.toml"),
+            state_toml: pool_dir.join("@rootfs_gen0/usr/lib/freeside/state.toml"),
+            cache_dir: dir.join("var/cache/straylight/packages"),
+            sync_state_wal: dir.join("var/lib/freeside/sync-state.toml"),
+            boot_uki_dir: dir.join("boot/EFI/freeside"),
+            boot_entries_dir: dir.join("boot/loader/entries"),
+            lock_file: dir.join("run/straylight/sync.lock"),
+        };
+
+        let (tb_main, sha_main) =
+            build_pkg_tarball_bytes("corepkg", "1.0.0", "usr/bin/corepkg", b"main-bin");
+        let (tb_pr, sha_pr) =
+            build_pkg_tarball_bytes("corepkg", "1.1.0-pr", "usr/bin/corepkg", b"pr-bin");
+
+        let make_tree = |ver: &str, sha: &str, sz: usize| {
+            let mut profiles_map = BTreeMap::new();
+            profiles_map.insert(
+                "core".to_string(),
+                crate::schema::ProfileDef {
+                    packages: vec!["corepkg".to_string()],
+                },
+            );
+            let mut pkgs_map = BTreeMap::new();
+            pkgs_map.insert(
+                "corepkg".to_string(),
+                RepoPackage {
+                    version: ver.to_string(),
+                    tarball: Some(format!("objects/tgz/{}.tar.gz", sha)),
+                    sha256: sha.to_string(),
+                    size: Some(sz as u64),
+                    caidx: None,
+                    src_commit: None,
+                    recipe_sha256: None,
+                },
+            );
+            let mut t = RepoTreeManifest {
+                tree: String::new(),
+                profiles: profiles_map,
+                packages: pkgs_map,
+            };
+            let h = compute_merkle_tree_hash(&t);
+            t.tree = h.clone();
+            let raw = toml::to_string_pretty(&t).unwrap();
+            let tsha = format!("{:x}", Sha256::digest(raw.as_bytes()));
+            (h, raw, tsha)
+        };
+
+        let (h_main, raw_main, tsha_main) = make_tree("1.0.0", &sha_main, tb_main.len());
+        let (h_pr, raw_pr, tsha_pr) = make_tree("1.1.0-pr", &sha_pr, tb_pr.len());
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/branches/main/head.toml".to_string(),
+            format!(
+                "branch = \"main\"\nupdated_at = \"2026-12-20T00:00:00Z\"\nlatest_tree = \"{}\"\ntree_sha256 = \"{}\"\n",
+                h_main, tsha_main
+            )
+            .into_bytes(),
+        );
+        routes.insert(
+            "/branches/pr-142/head.toml".to_string(),
+            format!(
+                "branch = \"pr-142\"\nupdated_at = \"2026-12-20T00:01:00Z\"\nlatest_tree = \"{}\"\ntree_sha256 = \"{}\"\n",
+                h_pr, tsha_pr
+            )
+            .into_bytes(),
+        );
+        routes.insert(format!("/trees/{}.toml", h_main), raw_main.into_bytes());
+        routes.insert(format!("/trees/{}.toml", h_pr), raw_pr.into_bytes());
+        routes.insert(format!("/objects/tgz/{}.tar.gz", sha_main), tb_main);
+        routes.insert(format!("/objects/tgz/{}.tar.gz", sha_pr), tb_pr);
+        let (repo_url, stop, handle) = spawn_mock_http(routes);
+
+        let mut repos_map = BTreeMap::new();
+        repos_map.insert(
+            "default".to_string(),
+            RepoEntry {
+                branch: "main".to_string(),
+                src_url: Some("https://github.com/freeside-os/packages.git".to_string()),
+                bin_url: Some(repo_url),
+                binary_only: false,
+                public_key: None,
+                keys_dir: Some(dir.join("empty_keys").to_string_lossy().to_string()),
+                allow_unsigned: true,
+                allow_insecure_http: true,
+            },
+        );
+        write_toml_atomic(&paths.repos_toml, &ReposConfig { repos: repos_map }).unwrap();
+
+        // Sync to pr-142 first
+        write_toml_atomic(
+            &paths.packages_toml,
+            &DesiredConfig {
+                system: SystemConfig {
+                    profile: "core".to_string(),
+                    branch: Some("pr-142".to_string()),
+                    tree: None,
+                    repo: None,
+                },
+                packages: DesiredPackages::default(),
+            },
+        )
+        .unwrap();
+        let mut engine = SyncEngine::new(paths.clone(), backend);
+        let res_pr = engine.sync(false, |_| {}).unwrap();
+        assert!(res_pr.changed);
+        let g_pr = res_pr.generation.unwrap();
+        assert_eq!(
+            fs::read_to_string(pool_dir.join(&g_pr).join("usr/bin/corepkg")).unwrap(),
+            "pr-bin"
+        );
+
+        // Switch back to main without rollback error
+        engine.backend.active = g_pr;
+        write_toml_atomic(
+            &paths.packages_toml,
+            &DesiredConfig {
+                system: SystemConfig {
+                    profile: "core".to_string(),
+                    branch: Some("main".to_string()),
+                    tree: None,
+                    repo: None,
+                },
+                packages: DesiredPackages::default(),
+            },
+        )
+        .unwrap();
+        let res_main = engine.sync(false, |_| {}).unwrap();
+        assert!(res_main.changed);
+        let g_main = res_main.generation.unwrap();
+        assert_eq!(
+            fs::read_to_string(pool_dir.join(&g_main).join("usr/bin/corepkg")).unwrap(),
+            "main-bin"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_repos_toml_rejects_missing_src_url_without_binary_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let pool_dir = dir.join("pool");
+        let backend = MockBackend::new(pool_dir.clone(), "@rootfs_gen0");
+        let paths = SyncPaths {
+            packages_toml: dir.join("etc/freeside/packages.toml"),
+            repos_toml: dir.join("etc/freeside/repos.toml"),
+            state_toml: pool_dir.join("@rootfs_gen0/usr/lib/freeside/state.toml"),
+            cache_dir: dir.join("var/cache/straylight/packages"),
+            sync_state_wal: dir.join("var/lib/freeside/sync-state.toml"),
+            boot_uki_dir: dir.join("boot/EFI/freeside"),
+            boot_entries_dir: dir.join("boot/loader/entries"),
+            lock_file: dir.join("run/straylight/sync.lock"),
+        };
+
+        let mut repos_map = BTreeMap::new();
+        repos_map.insert(
+            "default".to_string(),
+            RepoEntry {
+                branch: "main".to_string(),
+                src_url: None,
+                bin_url: Some("https://repo.freeside.os".to_string()),
+                binary_only: false,
+                public_key: None,
+                keys_dir: None,
+                allow_unsigned: false,
+                allow_insecure_http: false,
+            },
+        );
+        write_toml_atomic(&paths.repos_toml, &ReposConfig { repos: repos_map }).unwrap();
+        write_toml_atomic(
+            &paths.packages_toml,
+            &DesiredConfig {
+                system: SystemConfig {
+                    profile: "core".to_string(),
+                    branch: None,
+                    tree: None,
+                    repo: None,
+                },
+                packages: DesiredPackages::default(),
+            },
+        )
+        .unwrap();
+
+        let mut engine = SyncEngine::new(paths, backend);
+        let err = engine.sync(true, |_| {}).unwrap_err();
+        assert!(matches!(err, StraylightError::InvalidInput(_)));
+        assert!(err.to_string().contains("binary_only = true"));
+    }
+
+    #[test]
+    fn test_per_repo_key_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let default_keys = dir.join("keys/default");
+        let community_keys = dir.join("keys/community");
+        fs::create_dir_all(&default_keys).unwrap();
+        fs::create_dir_all(&community_keys).unwrap();
+
+        // Only community has a key; default's keys_dir is empty -> default rejects signed/unsigned manifest
+        let kp = crate::repo_publish::generate_ed25519_keypair(&community_keys).unwrap();
+        assert!(kp.public_key_path.exists());
+
+        let entry = RepoEntry {
+            branch: "main".to_string(),
+            src_url: Some("https://github.com/freeside-os/packages.git".to_string()),
+            bin_url: Some("http://127.0.0.1:1".to_string()),
+            binary_only: false,
+            public_key: None,
+            keys_dir: Some(default_keys.to_string_lossy().to_string()),
+            allow_unsigned: false,
+            allow_insecure_http: false,
+        };
+        let pol = RepoSecurityPolicy::for_repo("default", &entry);
+        assert_eq!(pol.keys_dirs, vec![default_keys]);
+    }
+
+    #[test]
+    fn test_status_detects_branch_drift() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let pool_dir = dir.join("pool");
+        let backend = MockBackend::new(pool_dir.clone(), "@rootfs_gen0");
+        let paths = SyncPaths {
+            packages_toml: dir.join("etc/freeside/packages.toml"),
+            repos_toml: dir.join("etc/freeside/repos.toml"),
+            state_toml: pool_dir.join("@rootfs_gen0/usr/lib/freeside/state.toml"),
+            cache_dir: dir.join("var/cache/straylight/packages"),
+            sync_state_wal: dir.join("var/lib/freeside/sync-state.toml"),
+            boot_uki_dir: dir.join("boot/EFI/freeside"),
+            boot_entries_dir: dir.join("boot/loader/entries"),
+            lock_file: dir.join("run/straylight/sync.lock"),
+        };
+
+        write_toml_atomic(
+            &paths.state_toml,
+            &InstalledState {
+                branch: "main".to_string(),
+                tree: "abcd1234".to_string(),
+                profile: "core".to_string(),
+                synced_at: "0".to_string(),
+                desired_apps: vec![],
+                local_overrides: BTreeMap::new(),
+                packages: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        write_toml_atomic(
+            &paths.packages_toml,
+            &DesiredConfig {
+                system: SystemConfig {
+                    profile: "core".to_string(),
+                    branch: Some("pr-142".to_string()),
+                    tree: None,
+                    repo: None,
+                },
+                packages: DesiredPackages::default(),
+            },
+        )
+        .unwrap();
+
+        let engine = SyncEngine::new(paths, backend);
+        let st = engine.status().unwrap();
+        assert!(st.drift_detected);
     }
 }

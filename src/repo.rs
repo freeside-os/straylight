@@ -1,6 +1,6 @@
 use crate::error::StraylightError;
 use crate::install::{compute_sha256_of_file, create_unique_temp_file};
-use crate::schema::{ChannelManifest, RepoTreeManifest};
+use crate::schema::{HeadManifest, RepoEntry, RepoTreeManifest};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -8,9 +8,27 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const DOMAIN_CHANNEL_V1: &[u8] = b"freeside-channel-v1\n";
+pub const DOMAIN_HEAD_V1: &[u8] = b"freeside-head-v1\n";
 pub const DOMAIN_TREE_V1: &[u8] = b"freeside-tree-v1\n";
 const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+
+pub fn validate_branch_name(branch: &str) -> Result<(), StraylightError> {
+    if branch.is_empty()
+        || branch.starts_with('/')
+        || branch.ends_with('/')
+        || branch.contains("..")
+        || branch.split('/').any(|seg| seg.is_empty())
+        || !branch
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+    {
+        return Err(StraylightError::InvalidInput(format!(
+            "Invalid repository branch name '{}'",
+            branch
+        )));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 pub struct RepoSecurityPolicy {
@@ -25,11 +43,29 @@ impl Default for RepoSecurityPolicy {
         Self {
             public_key_hex: None,
             keys_dirs: vec![
-                PathBuf::from("/usr/lib/freeside/keys"),
-                PathBuf::from("/etc/freeside/keys"),
+                PathBuf::from("/usr/lib/freeside/keys/default"),
+                PathBuf::from("/etc/freeside/keys/default"),
             ],
             allow_unsigned: false,
             allow_insecure_http: false,
+        }
+    }
+}
+
+impl RepoSecurityPolicy {
+    pub fn for_repo(repo_name: &str, entry: &RepoEntry) -> Self {
+        let keys_dirs = match entry.keys_dir.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(kd) => vec![PathBuf::from(kd)],
+            None => vec![
+                PathBuf::from(format!("/usr/lib/freeside/keys/{}", repo_name)),
+                PathBuf::from(format!("/etc/freeside/keys/{}", repo_name)),
+            ],
+        };
+        Self {
+            public_key_hex: entry.public_key.clone(),
+            keys_dirs,
+            allow_unsigned: entry.allow_unsigned,
+            allow_insecure_http: entry.allow_insecure_http,
         }
     }
 }
@@ -283,7 +319,7 @@ impl RepoClient {
             );
         } else {
             return Err(StraylightError::Integrity(format!(
-                "Unsigned repository rejected for '{}': install Ed25519 keys in /usr/lib/freeside/keys/ or set allow_unsigned = true",
+                "Unsigned repository rejected for '{}': install Ed25519 keys in /usr/lib/freeside/keys/<repo>/ or set allow_unsigned = true",
                 rel_path
             )));
         }
@@ -291,10 +327,19 @@ impl RepoClient {
         Ok(body)
     }
 
-    pub fn fetch_channel(&self) -> Result<ChannelManifest, StraylightError> {
-        let body = self.fetch_verified_manifest_text("channel.toml", DOMAIN_CHANNEL_V1)?;
-        toml::from_str(&body)
-            .map_err(|e| StraylightError::Integrity(format!("Failed parsing channel.toml: {}", e)))
+    pub fn fetch_head(&self, branch: &str) -> Result<HeadManifest, StraylightError> {
+        validate_branch_name(branch)?;
+        let rel = format!("branches/{}/head.toml", branch);
+        let body = self.fetch_verified_manifest_text(&rel, DOMAIN_HEAD_V1)?;
+        let head: HeadManifest = toml::from_str(&body)
+            .map_err(|e| StraylightError::Integrity(format!("Failed parsing {}: {}", rel, e)))?;
+        if head.branch != branch {
+            return Err(StraylightError::Integrity(format!(
+                "Head manifest {} declared mismatched branch '{}'",
+                rel, head.branch
+            )));
+        }
+        Ok(head)
     }
 
     pub fn fetch_tree(
@@ -488,19 +533,48 @@ mod tests {
     fn test_domain_separated_signature_and_merkle_hash() {
         let sk = SigningKey::from_bytes(&[9u8; 32]);
         let vk = sk.verifying_key();
-        let payload = b"channel = \"stable\"\n";
-        let mut msg = Vec::from(DOMAIN_CHANNEL_V1);
+        let payload = b"branch = \"main\"\n";
+        let mut msg = Vec::from(DOMAIN_HEAD_V1);
         msg.extend_from_slice(payload);
         let sig_hex = to_hex(&sk.sign(&msg).to_bytes());
 
         assert!(
-            verify_manifest_signature_with_domain(DOMAIN_CHANNEL_V1, payload, &sig_hex, &[vk])
+            verify_manifest_signature_with_domain(DOMAIN_HEAD_V1, payload, &sig_hex, &[vk])
                 .is_ok()
         );
         // Cross-domain signature replay must fail
         assert!(
             verify_manifest_signature_with_domain(DOMAIN_TREE_V1, payload, &sig_hex, &[vk])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn test_validate_branch_name_and_per_repo_policy() {
+        assert!(validate_branch_name("main").is_ok());
+        assert!(validate_branch_name("pr-142").is_ok());
+        assert!(validate_branch_name("dev/alice").is_ok());
+        for bad in ["", "/main", "main/", "pr..1", "a//b", "bad branch"] {
+            assert!(validate_branch_name(bad).is_err(), "expected {} invalid", bad);
+        }
+
+        let entry = RepoEntry {
+            branch: "main".to_string(),
+            src_url: Some("https://example.com/pkg.git".to_string()),
+            bin_url: Some("https://example.com/bin".to_string()),
+            binary_only: false,
+            public_key: None,
+            keys_dir: None,
+            allow_unsigned: false,
+            allow_insecure_http: false,
+        };
+        let pol = RepoSecurityPolicy::for_repo("community", &entry);
+        assert_eq!(
+            pol.keys_dirs,
+            vec![
+                PathBuf::from("/usr/lib/freeside/keys/community"),
+                PathBuf::from("/etc/freeside/keys/community"),
+            ]
         );
     }
 }

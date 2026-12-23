@@ -1,3 +1,4 @@
-[default]
-channel = "stable"
-url = "https://repo.freeside.os/stable"
+[repos.default]
+branch = "main"
+src_url = "https://github.com/freeside-os/packages.git"
+bin_url = "https://repo.freeside.os"

@@ -16,6 +16,8 @@ pub struct DesiredConfig {
 pub struct SystemConfig {
     pub profile: String,
     #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
     pub tree: Option<String>,
     #[serde(default)]
     pub repo: Option<String>,
@@ -25,6 +27,7 @@ impl Default for SystemConfig {
     fn default() -> Self {
         Self {
             profile: "core".to_string(),
+            branch: None,
             tree: None,
             repo: None,
         }
@@ -47,15 +50,42 @@ pub struct LocalPackageEntry {
     pub sha256: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+fn default_branch() -> String {
+    "main".to_string()
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct ReposConfig {
-    pub default: RepoEntry,
+    #[serde(default)]
+    pub repos: BTreeMap<String, RepoEntry>,
+}
+
+impl ReposConfig {
+    pub fn default_repo(&self) -> Option<&RepoEntry> {
+        self.repos.get("default")
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.repos.is_empty() {
+            return Err("No repositories defined under [repos.*] in repos.toml".to_string());
+        }
+        for (name, entry) in &self.repos {
+            entry.validate(name)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RepoEntry {
-    pub channel: String,
-    pub url: String,
+    #[serde(default = "default_branch")]
+    pub branch: String,
+    #[serde(default)]
+    pub src_url: Option<String>,
+    #[serde(default)]
+    pub bin_url: Option<String>,
+    #[serde(default)]
+    pub binary_only: bool,
     #[serde(default)]
     pub public_key: Option<String>,
     #[serde(default)]
@@ -66,13 +96,39 @@ pub struct RepoEntry {
     pub allow_insecure_http: bool,
 }
 
+impl RepoEntry {
+    pub fn validate(&self, name: &str) -> Result<(), String> {
+        let has_src = self.src_url.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_bin = self.bin_url.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if !has_src && !has_bin {
+            return Err(format!(
+                "Repository '{}' must define at least one of src_url or bin_url",
+                name
+            ));
+        }
+        if !has_src && !self.binary_only {
+            return Err(format!(
+                "Repository '{}' omits src_url without setting binary_only = true",
+                name
+            ));
+        }
+        if self.binary_only && !has_bin {
+            return Err(format!(
+                "Repository '{}' sets binary_only = true but omits bin_url",
+                name
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
-pub struct InstalledTree {
+pub struct InstalledState {
+    #[serde(default = "default_branch")]
+    pub branch: String,
     pub tree: String,
     pub profile: String,
     pub synced_at: String,
-    #[serde(default)]
-    pub channel_sequence: u64,
     #[serde(default)]
     pub desired_apps: Vec<String>,
     #[serde(default)]
@@ -88,12 +144,10 @@ pub struct InstalledPackage {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ChannelManifest {
-    pub channel: String,
+pub struct HeadManifest {
+    pub branch: String,
     pub updated_at: String,
     pub latest_tree: String,
-    #[serde(default)]
-    pub sequence: u64,
     #[serde(default)]
     pub tree_sha256: String,
 }
@@ -122,6 +176,43 @@ pub struct RepoPackage {
     pub size: Option<u64>,
     #[serde(default)]
     pub caidx: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_sha256: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct BuildProvenance {
+    pub pkg: String,
+    pub version: String,
+    pub recipe_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_commit: Option<String>,
+    #[serde(default)]
+    pub built_at: String,
+    #[serde(default)]
+    pub deps: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct PrAttestation {
+    pub schema: String,
+    pub pr: u64,
+    pub commit: String,
+    pub base_tree: String,
+    #[serde(default)]
+    pub packages: BTreeMap<String, AttestedPackage>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct AttestedPackage {
+    pub version: String,
+    pub recipe_sha256: String,
+    pub tarball_sha256: String,
+    pub size: u64,
+    #[serde(default)]
+    pub deps: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -191,6 +282,7 @@ mod tests {
         let cfg = DesiredConfig {
             system: SystemConfig {
                 profile: "dev".to_string(),
+                branch: Some("pr-42".to_string()),
                 tree: Some("abc123".to_string()),
                 repo: Some("http://10.0.2.2:8000".to_string()),
             },
@@ -204,7 +296,50 @@ mod tests {
 
         let loaded: DesiredConfig = load_toml(&path).unwrap();
         assert_eq!(loaded.system.profile, "dev");
+        assert_eq!(loaded.system.branch.as_deref(), Some("pr-42"));
         assert_eq!(loaded.system.tree.as_deref(), Some("abc123"));
         assert_eq!(loaded.packages.apps, vec!["kitty"]);
+    }
+
+    #[test]
+    fn test_repos_config_validation_and_multi_repo_roundtrip() {
+        let valid: ReposConfig = toml::from_str(
+            r#"
+[repos.default]
+branch = "main"
+src_url = "https://github.com/freeside-os/packages.git"
+bin_url = "https://repo.freeside.os"
+
+[repos.community]
+src_url = "https://example.com/community.git"
+"#,
+        )
+        .unwrap();
+        assert!(valid.validate().is_ok());
+        assert_eq!(valid.default_repo().unwrap().branch, "main");
+        assert_eq!(valid.repos["community"].branch, "main");
+
+        let bin_only_rejected: ReposConfig = toml::from_str(
+            r#"
+[repos.vendor]
+bin_url = "https://vendor.example.com/repo"
+"#,
+        )
+        .unwrap();
+        let err = bin_only_rejected.validate().unwrap_err();
+        assert!(err.contains("binary_only = true"));
+
+        let bin_only_ok: ReposConfig = toml::from_str(
+            r#"
+[repos.vendor]
+binary_only = true
+bin_url = "https://vendor.example.com/repo"
+"#,
+        )
+        .unwrap();
+        assert!(bin_only_ok.validate().is_ok());
+
+        let empty = ReposConfig::default();
+        assert!(empty.validate().is_err());
     }
 }

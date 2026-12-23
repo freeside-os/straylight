@@ -39,7 +39,7 @@ straylight pkg install <tarball|name-ver> # Single-pass differential install int
 * `systemd/straylight-recover.service` — Boot-time crash recovery (`ConditionPathExists=/var/lib/freeside/sync-state.toml`)
 * `polkit/org.freeside.straylight.policy` — Polkit actions `org.freeside.straylight.sync`, `org.freeside.straylight.manage-packages`, & `org.freeside.straylight.prune`
 * `polkit/10-straylight.rules` — Polkit rule granting `wheel` group passwordless access to `org.freeside.straylight.*` actions
-* `repos.toml` — Default upstream repository config (`/usr/lib/freeside/repos.toml`)
+* `repos.toml` — Default upstream repository config (`/etc/freeside/repos.toml`, lowerdir `/usr/share/freeside/etc/freeside/repos.toml`)
 
 ## Build & Test
 
