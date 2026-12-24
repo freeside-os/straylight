@@ -37,7 +37,9 @@ fn validate_rel_key(key: &str) -> Result<(), StraylightError> {
         || key.starts_with('/')
         || key.contains('\\')
         || key.contains('\0')
-        || key.split('/').any(|s| s.is_empty() || s == "." || s == "..")
+        || key
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
     {
         return Err(StraylightError::InvalidInput(format!(
             "Invalid storage key '{}'",
@@ -73,7 +75,10 @@ pub trait StorageBackend: Send + Sync {
     fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, StraylightError>;
     fn mtime_secs(&self, key: &str) -> Result<u64, StraylightError>;
     fn file_path_for_read(&self, key: &str) -> Result<PathBuf, StraylightError>;
-    fn with_lock(&self, f: &mut dyn FnMut(&dyn StorageBackend) -> Result<(), StraylightError>) -> Result<(), StraylightError>;
+    fn with_lock(
+        &self,
+        f: &mut dyn FnMut(&dyn StorageBackend) -> Result<(), StraylightError>,
+    ) -> Result<(), StraylightError>;
 }
 
 pub struct LocalDirStorage {
@@ -150,7 +155,8 @@ impl StorageBackend for LocalDirStorage {
 
     fn put_atomic(&self, key: &str, data: &[u8]) -> Result<(), StraylightError> {
         let dest = self.resolve_key(key)?;
-        let (tmp, mut f) = create_unique_temp_file(&dest).map_err(StraylightError::TransactionFailed)?;
+        let (tmp, mut f) =
+            create_unique_temp_file(&dest).map_err(StraylightError::TransactionFailed)?;
         let write_res = f
             .write_all(data)
             .and_then(|_| f.flush())
@@ -184,8 +190,8 @@ impl StorageBackend for LocalDirStorage {
         }
         let (tmp, mut out) =
             create_unique_temp_file(&dst).map_err(StraylightError::TransactionFailed)?;
-        let mut inp = File::open(&src)
-            .map_err(|e| StraylightError::TransactionFailed(e.to_string()))?;
+        let mut inp =
+            File::open(&src).map_err(|e| StraylightError::TransactionFailed(e.to_string()))?;
         let res = std::io::copy(&mut inp, &mut out)
             .and_then(|_| out.flush())
             .and_then(|_| out.sync_all());
@@ -224,8 +230,7 @@ impl StorageBackend for LocalDirStorage {
         let mut keys = Vec::new();
         Self::collect_keys_recursive(&self.root, &dir, &mut keys)?;
         count += keys.len();
-        fs::remove_dir_all(&dir)
-            .map_err(|e| StraylightError::TransactionFailed(e.to_string()))?;
+        fs::remove_dir_all(&dir).map_err(|e| StraylightError::TransactionFailed(e.to_string()))?;
         Ok(count)
     }
 
@@ -442,7 +447,13 @@ fn send_http_response(
 
 fn send_json_error(stream: &mut TcpStream, status: u16, reason: &str, msg: &str) {
     let payload = serde_json::json!({ "error": msg }).to_string();
-    send_http_response(stream, status, reason, "application/json", payload.as_bytes());
+    send_http_response(
+        stream,
+        status,
+        reason,
+        "application/json",
+        payload.as_bytes(),
+    );
 }
 
 fn map_err_status(err: &StraylightError) -> (u16, &'static str) {
@@ -492,7 +503,9 @@ fn read_http_head<R: BufRead>(reader: &mut R) -> Result<HttpRequestHead, String>
         return Err("Empty HTTP request".to_string());
     }
     let mut total_bytes = request_line.len();
-    let mut parts = request_line.trim_end_matches(['\r', '\n']).split_whitespace();
+    let mut parts = request_line
+        .trim_end_matches(['\r', '\n'])
+        .split_whitespace();
     let method = parts
         .next()
         .ok_or_else(|| "Missing HTTP method".to_string())?
@@ -513,7 +526,10 @@ fn read_http_head<R: BufRead>(reader: &mut R) -> Result<HttpRequestHead, String>
         }
         total_bytes += line.len();
         if total_bytes > MAX_HTTP_HEADER_BYTES {
-            return Err(format!("HTTP headers exceeded {} bytes", MAX_HTTP_HEADER_BYTES));
+            return Err(format!(
+                "HTTP headers exceeded {} bytes",
+                MAX_HTTP_HEADER_BYTES
+            ));
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
@@ -1040,13 +1056,14 @@ fn handle_promote(state: &RegistryState, body: &[u8]) -> Result<(u16, String), S
     ))
 }
 
-fn handle_delete_pr_branch(state: &RegistryState, pr: u64) -> Result<(u16, String), StraylightError> {
+fn handle_delete_pr_branch(
+    state: &RegistryState,
+    pr: u64,
+) -> Result<(u16, String), StraylightError> {
     let b_del = state
         .storage
         .delete_prefix(&format!("branches/pr-{}", pr))?;
-    let s_del = state
-        .storage
-        .delete_prefix(&format!("staging/pr-{}", pr))?;
+    let s_del = state.storage.delete_prefix(&format!("staging/pr-{}", pr))?;
     Ok((
         200,
         serde_json::json!({ "deleted_branch_files": b_del, "deleted_staging_files": s_del })
@@ -1091,7 +1108,10 @@ fn handle_gc(state: &RegistryState, body: &[u8]) -> Result<(u16, String), Strayl
         }
         all_tree_keys.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         for (_, key) in all_tree_keys.iter().take(keep_main_trees) {
-            if let Some(stem) = key.strip_prefix("trees/").and_then(|s| s.strip_suffix(".toml")) {
+            if let Some(stem) = key
+                .strip_prefix("trees/")
+                .and_then(|s| s.strip_suffix(".toml"))
+            {
                 live_trees.insert(stem.to_string());
             }
         }
@@ -1141,7 +1161,9 @@ fn handle_gc(state: &RegistryState, body: &[u8]) -> Result<(u16, String), Strayl
         }
 
         for (_, key) in &all_tree_keys {
-            if let Some(stem) = key.strip_prefix("trees/").and_then(|s| s.strip_suffix(".toml"))
+            if let Some(stem) = key
+                .strip_prefix("trees/")
+                .and_then(|s| s.strip_suffix(".toml"))
                 && !live_trees.contains(stem)
             {
                 let mtime = storage.mtime_secs(key).unwrap_or(now);
@@ -1164,11 +1186,7 @@ fn handle_gc(state: &RegistryState, body: &[u8]) -> Result<(u16, String), Strayl
     Ok((200, resp))
 }
 
-fn handle_static_get(
-    state: &RegistryState,
-    stream: &mut TcpStream,
-    rel_key: &str,
-) {
+fn handle_static_get(state: &RegistryState, stream: &mut TcpStream, rel_key: &str) {
     if !state.config.static_read {
         send_json_error(stream, 404, "Not Found", "Static read disabled");
         return;
@@ -1254,13 +1272,9 @@ fn handle_connection(
         && let Some(sha_name) = head.path.strip_prefix("/_incoming/")
     {
         match handle_put_incoming(&state, &head, &mut reader, &mut stream, sha_name) {
-            Ok((code, body)) => send_http_response(
-                &mut stream,
-                code,
-                "OK",
-                "application/json",
-                body.as_bytes(),
-            ),
+            Ok((code, body)) => {
+                send_http_response(&mut stream, code, "OK", "application/json", body.as_bytes())
+            }
             Err(e) => {
                 let (code, reason) = map_err_status(&e);
                 send_json_error(&mut stream, code, reason, e.message());
@@ -1581,7 +1595,11 @@ mod tests {
         );
         let ssh_pub = fs::read_to_string(root.join("id_ed25519.pub")).unwrap();
         let allowed_signers = root.join("allowed_signers");
-        fs::write(&allowed_signers, format!("dev@freeside.os {}\n", ssh_pub.trim())).unwrap();
+        fs::write(
+            &allowed_signers,
+            format!("dev@freeside.os {}\n", ssh_pub.trim()),
+        )
+        .unwrap();
 
         let storage = Arc::new(LocalDirStorage::new(repo_dir.clone()).unwrap());
         let verifier = Arc::new(LocalGitPrVerifier {
@@ -1630,7 +1648,10 @@ mod tests {
         )
         .unwrap();
         git(&pkgs_repo, &["add", "."]);
-        git(&pkgs_repo, &["commit", "--no-gpg-sign", "-m", "bump zlib and curl"]);
+        git(
+            &pkgs_repo,
+            &["commit", "--no-gpg-sign", "-m", "bump zlib and curl"],
+        );
         let head_sha = String::from_utf8(
             Command::new("git")
                 .arg("-C")
@@ -1685,7 +1706,8 @@ mod tests {
 
         // Promote PR 1 -> main (intra-PR dep check passes)
         let agent = ureq::Agent::new();
-        let prom_body = serde_json::to_vec(&serde_json::json!({ "pr": 1, "head_sha": head_sha })).unwrap();
+        let prom_body =
+            serde_json::to_vec(&serde_json::json!({ "pr": 1, "head_sha": head_sha })).unwrap();
         let prom_resp = agent
             .post(&format!("{}/promote", base_url))
             .set("Content-Type", "application/json")
@@ -1717,7 +1739,8 @@ mod tests {
             base_tree: None,
         })
         .unwrap();
-        let drift_body = serde_json::to_vec(&serde_json::json!({ "pr": 2, "head_sha": head_sha })).unwrap();
+        let drift_body =
+            serde_json::to_vec(&serde_json::json!({ "pr": 2, "head_sha": head_sha })).unwrap();
         let drift_err = agent
             .post(&format!("{}/promote", base_url))
             .set("Content-Type", "application/json")
@@ -1730,7 +1753,9 @@ mod tests {
             .delete(&format!("{}/branches/pr-2", base_url))
             .call()
             .unwrap();
-        let gc_body = serde_json::to_vec(&serde_json::json!({ "keep_main_trees": 1, "grace_secs": 0 })).unwrap();
+        let gc_body =
+            serde_json::to_vec(&serde_json::json!({ "keep_main_trees": 1, "grace_secs": 0 }))
+                .unwrap();
         let gc_http = agent
             .post(&format!("{}/gc", base_url))
             .set("Content-Type", "application/json")
@@ -1774,11 +1799,8 @@ mod tests {
             packages: spoof_pkgs,
         };
         let spoof_toml = toml::to_string_pretty(&spoof_att).unwrap();
-        let spoof_sig = crate::attestation::sign_attestation_bytes(
-            spoof_toml.as_bytes(),
-            &ssh_key,
-        )
-        .unwrap();
+        let spoof_sig =
+            crate::attestation::sign_attestation_bytes(spoof_toml.as_bytes(), &ssh_key).unwrap();
         let spoof_env = serde_json::to_vec(&serde_json::json!({
             "attestation_toml": spoof_toml,
             "attestation_sig": spoof_sig,
@@ -1812,7 +1834,10 @@ mod tests {
 
     #[test]
     fn test_read_line_capped_rejects_oversized_header() {
-        let oversized = format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(MAX_HTTP_LINE_BYTES + 32));
+        let oversized = format!(
+            "GET /{} HTTP/1.1\r\n\r\n",
+            "a".repeat(MAX_HTTP_LINE_BYTES + 32)
+        );
         let mut reader = BufReader::new(oversized.as_bytes());
         let err = read_http_head(&mut reader).unwrap_err();
         assert!(err.contains("exceeded"));

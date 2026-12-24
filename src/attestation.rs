@@ -243,7 +243,11 @@ mod tests {
 
         let pub_line = fs::read_to_string(tmp.path().join("id_ed25519.pub")).unwrap();
         let allowed_signers = tmp.path().join("allowed_signers");
-        fs::write(&allowed_signers, format!("alice@freeside.os {}\n", pub_line.trim())).unwrap();
+        fs::write(
+            &allowed_signers,
+            format!("alice@freeside.os {}\n", pub_line.trim()),
+        )
+        .unwrap();
 
         let mut pkgs = BTreeMap::new();
         pkgs.insert(

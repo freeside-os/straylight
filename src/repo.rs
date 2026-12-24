@@ -539,8 +539,7 @@ mod tests {
         let sig_hex = to_hex(&sk.sign(&msg).to_bytes());
 
         assert!(
-            verify_manifest_signature_with_domain(DOMAIN_HEAD_V1, payload, &sig_hex, &[vk])
-                .is_ok()
+            verify_manifest_signature_with_domain(DOMAIN_HEAD_V1, payload, &sig_hex, &[vk]).is_ok()
         );
         // Cross-domain signature replay must fail
         assert!(
@@ -555,7 +554,11 @@ mod tests {
         assert!(validate_branch_name("pr-142").is_ok());
         assert!(validate_branch_name("dev/alice").is_ok());
         for bad in ["", "/main", "main/", "pr..1", "a//b", "bad branch"] {
-            assert!(validate_branch_name(bad).is_err(), "expected {} invalid", bad);
+            assert!(
+                validate_branch_name(bad).is_err(),
+                "expected {} invalid",
+                bad
+            );
         }
 
         let entry = RepoEntry {

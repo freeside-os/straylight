@@ -585,7 +585,10 @@ mod tests {
                 command: PkgCommands::Upload(_)
             }
         ));
-        assert!(Cli::try_parse_from(["straylight", "repo", "keygen", "--output-dir", "/tmp/k"]).is_err());
+        assert!(
+            Cli::try_parse_from(["straylight", "repo", "keygen", "--output-dir", "/tmp/k"])
+                .is_err()
+        );
     }
 
     #[test]

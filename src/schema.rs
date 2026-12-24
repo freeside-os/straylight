@@ -98,8 +98,14 @@ pub struct RepoEntry {
 
 impl RepoEntry {
     pub fn validate(&self, name: &str) -> Result<(), String> {
-        let has_src = self.src_url.as_deref().is_some_and(|s| !s.trim().is_empty());
-        let has_bin = self.bin_url.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_src = self
+            .src_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_bin = self
+            .bin_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
         if !has_src && !has_bin {
             return Err(format!(
                 "Repository '{}' must define at least one of src_url or bin_url",

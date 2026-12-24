@@ -68,7 +68,10 @@ struct PkgVersionField {
     version: toml::Value,
 }
 
-fn check_clean_git_and_head(packages_dir: &Path, packages: &[String]) -> Result<String, StraylightError> {
+fn check_clean_git_and_head(
+    packages_dir: &Path,
+    packages: &[String],
+) -> Result<String, StraylightError> {
     for pkg in packages {
         let out = Command::new("git")
             .arg("-C")
@@ -218,9 +221,8 @@ pub fn upload_packages(opts: &UploadOptions) -> Result<UploadResult, StraylightE
                 .map_err(|e| map_ureq_err(&format!("GET {}", url), e))?
                 .into_string()
                 .map_err(|e| StraylightError::Network(format!("Reading {}: {}", url, e)))?;
-            let head: HeadManifest = toml::from_str(&body).map_err(|e| {
-                StraylightError::Integrity(format!("Parsing {}: {}", url, e))
-            })?;
+            let head: HeadManifest = toml::from_str(&body)
+                .map_err(|e| StraylightError::Integrity(format!("Parsing {}: {}", url, e)))?;
             head.latest_tree
         }
     };
@@ -240,7 +242,8 @@ pub fn upload_packages(opts: &UploadOptions) -> Result<UploadResult, StraylightE
                     opts.tarballs_dir.display()
                 ))
             })?;
-        let (tb_name, tb_ver, provenance_opt) = read_tarball_manifest_and_provenance(&tarball_path)?;
+        let (tb_name, tb_ver, provenance_opt) =
+            read_tarball_manifest_and_provenance(&tarball_path)?;
         if tb_name != *pkg || tb_ver != version {
             return Err(StraylightError::Integrity(format!(
                 "Tarball {} metadata ({} v{}) mismatches recipe ({} v{})",

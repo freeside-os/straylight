@@ -1670,7 +1670,10 @@ mod tests {
         );
 
         let mut routes = HashMap::new();
-        routes.insert("/branches/main/head.toml".to_string(), head_toml.into_bytes());
+        routes.insert(
+            "/branches/main/head.toml".to_string(),
+            head_toml.into_bytes(),
+        );
         routes.insert(format!("/trees/{}.toml", tree_hash), tree_toml.into_bytes());
         routes.insert(format!("/{}", core_rel), core_v2_tb);
         routes.insert(format!("/{}", new_rel), new_tb);
@@ -1963,7 +1966,10 @@ mod tests {
             tree_hash, tree_sha256
         );
         let mut routes = HashMap::new();
-        routes.insert("/branches/main/head.toml".to_string(), head_toml.into_bytes());
+        routes.insert(
+            "/branches/main/head.toml".to_string(),
+            head_toml.into_bytes(),
+        );
         routes.insert(format!("/trees/{}.toml", tree_hash), tree_toml.into_bytes());
         let (repo_url, stop, handle) = spawn_mock_http(routes);
 
@@ -2104,7 +2110,10 @@ mod tests {
             tree_hash, tree_sha256
         );
         let mut routes = HashMap::new();
-        routes.insert("/branches/main/head.toml".to_string(), head_toml.into_bytes());
+        routes.insert(
+            "/branches/main/head.toml".to_string(),
+            head_toml.into_bytes(),
+        );
         routes.insert(format!("/trees/{}.toml", tree_hash), tree_toml.into_bytes());
         routes.insert(format!("/{}", up_rel), upstream_tb);
         let (repo_url, stop, handle) = spawn_mock_http(routes);

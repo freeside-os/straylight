@@ -547,17 +547,20 @@ pub fn read_tarball_manifest_and_provenance(
     for entry in archive.entries().map_err(io_err)? {
         let entry = entry.map_err(io_err)?;
         let path = entry.path().map_err(io_err)?;
-        let norm = path
-            .to_string_lossy()
-            .trim_start_matches("./")
-            .to_string();
+        let norm = path.to_string_lossy().trim_start_matches("./").to_string();
         if norm == "meta/package.manifest" {
             let mut s = String::new();
-            entry.take(1024 * 1024).read_to_string(&mut s).map_err(io_err)?;
+            entry
+                .take(1024 * 1024)
+                .read_to_string(&mut s)
+                .map_err(io_err)?;
             manifest_text = Some(s);
         } else if norm == "meta/build.toml" {
             let mut s = String::new();
-            entry.take(1024 * 1024).read_to_string(&mut s).map_err(io_err)?;
+            entry
+                .take(1024 * 1024)
+                .read_to_string(&mut s)
+                .map_err(io_err)?;
             build_text = Some(s);
         }
         if manifest_text.is_some() && build_text.is_some() {
@@ -832,19 +835,18 @@ pub fn generate_repo(opts: &GenerateRepoOptions) -> Result<GenerateRepoResult, S
         resolved_profiles.insert(profile_name.clone(), ProfileDef { packages: pkgs });
     }
 
-    let mut package_records: BTreeMap<String, RepoPackage> = if let Some(base_path) = &opts.base_tree
-    {
-        let base_manifest: RepoTreeManifest =
-            load_toml(base_path).map_err(StraylightError::InvalidInput)?;
-        base_manifest.packages
-    } else {
-        BTreeMap::new()
-    };
+    let mut package_records: BTreeMap<String, RepoPackage> =
+        if let Some(base_path) = &opts.base_tree {
+            let base_manifest: RepoTreeManifest =
+                load_toml(base_path).map_err(StraylightError::InvalidInput)?;
+            base_manifest.packages
+        } else {
+            BTreeMap::new()
+        };
 
     if let Some(tarballs_dir) = &opts.tarballs_dir {
         for (pkg_name, m) in &manifests {
-            let Some(tarball) =
-                find_package_tarball_any_build(tarballs_dir, pkg_name, &m.version)
+            let Some(tarball) = find_package_tarball_any_build(tarballs_dir, pkg_name, &m.version)
             else {
                 continue;
             };
@@ -872,8 +874,7 @@ pub fn generate_repo(opts: &GenerateRepoOptions) -> Result<GenerateRepoResult, S
 
     for tarball in &opts.add_tarballs {
         let (pkg_name, version, provenance) = read_tarball_manifest_and_provenance(tarball)?;
-        let sha256 =
-            compute_sha256_of_file(tarball).map_err(StraylightError::TransactionFailed)?;
+        let sha256 = compute_sha256_of_file(tarball).map_err(StraylightError::TransactionFailed)?;
         let size = fs::metadata(tarball).map_err(io_err)?.len();
         let rel = format!("objects/tgz/{}.tar.gz", sha256);
         if opts.copy_artifacts {
@@ -936,11 +937,7 @@ pub fn generate_repo(opts: &GenerateRepoOptions) -> Result<GenerateRepoResult, S
         )
         .map_err(io_err)?;
         let head_sig = sign_manifest_bytes(DOMAIN_HEAD_V1, &head_toml, &sk);
-        fs::write(
-            branch_dir.join("head.toml.sig"),
-            format!("{}\n", head_sig),
-        )
-        .map_err(io_err)?;
+        fs::write(branch_dir.join("head.toml.sig"), format!("{}\n", head_sig)).map_err(io_err)?;
         signed = true;
     }
 
@@ -1168,8 +1165,12 @@ packages = ["openssh"]
             add_tarballs: vec![extra_tb],
         })
         .unwrap();
-        let pr_tree: RepoTreeManifest =
-            load_toml(&output_dir.join("trees").join(format!("{}.toml", res_pr.tree_hash))).unwrap();
+        let pr_tree: RepoTreeManifest = load_toml(
+            &output_dir
+                .join("trees")
+                .join(format!("{}.toml", res_pr.tree_hash)),
+        )
+        .unwrap();
         assert_eq!(pr_tree.packages["musl"].version, "1.2.7");
         assert_eq!(
             pr_tree.packages["musl"].src_commit.as_deref(),
