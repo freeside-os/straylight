@@ -4,7 +4,7 @@ use crate::install::{compute_sha256_of_file, validate_pkg_name};
 use crate::repo_publish::{
     compute_recipe_sha256, find_package_tarball_any_build, read_tarball_manifest_and_provenance,
 };
-use crate::schema::{AttestedPackage, HeadManifest, PrAttestation};
+use crate::schema::{AttestedPackage, HeadManifest, PackageManifest, PrAttestation};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -56,16 +56,6 @@ struct UploadSlot {
 #[derive(Debug, Deserialize)]
 struct PublishResponse {
     tree_hash: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct PkgManifestVersion {
-    package: PkgVersionField,
-}
-
-#[derive(Debug, Deserialize)]
-struct PkgVersionField {
-    version: toml::Value,
 }
 
 fn check_clean_git_and_head(
@@ -130,17 +120,14 @@ fn read_manifest_version(pkg_dir: &Path) -> Result<String, StraylightError> {
             e
         ))
     })?;
-    let parsed: PkgManifestVersion = toml::from_str(&raw).map_err(|e| {
+    let parsed: PackageManifest = toml::from_str(&raw).map_err(|e| {
         StraylightError::InvalidInput(format!(
             "Failed parsing {}/package.manifest: {}",
             pkg_dir.display(),
             e
         ))
     })?;
-    Ok(match parsed.package.version {
-        toml::Value::String(s) => s,
-        other => other.to_string().trim_matches('"').to_string(),
-    })
+    Ok(parsed.package.version_string())
 }
 
 fn map_ureq_err(ctx: &str, err: ureq::Error) -> StraylightError {

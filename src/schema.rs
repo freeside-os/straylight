@@ -221,6 +221,72 @@ pub struct AttestedPackage {
     pub deps: BTreeMap<String, String>,
 }
 
+fn default_file_type() -> String {
+    "file".to_string()
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct FileRecord {
+    pub path: String,
+    #[serde(rename = "type", default = "default_file_type")]
+    pub file_type: String,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub uid: Option<u32>,
+    #[serde(default)]
+    pub gid: Option<u32>,
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default, Clone)]
+pub struct FilesManifest {
+    #[serde(default)]
+    pub files: Vec<FileRecord>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct PackageManifest {
+    pub package: PackageMeta,
+    #[serde(default)]
+    pub sources: Vec<PackageSourceEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct PackageMeta {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub version: toml::Value,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub meta: bool,
+}
+
+impl PackageMeta {
+    pub fn version_string(&self) -> String {
+        match &self.version {
+            toml::Value::String(s) => s.clone(),
+            other => other.to_string().trim_matches('"').to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct PackageSourceEntry {
+    #[serde(default)]
+    pub file: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SyncStateWal {
     pub state: String, // "staging" | "committing" | "committed"

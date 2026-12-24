@@ -1,6 +1,7 @@
 use crate::build::is_root;
+use crate::schema::PackageManifest;
+pub use crate::schema::{FileRecord, FilesManifest};
 use flate2::read::GzDecoder;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, Permissions};
@@ -9,39 +10,6 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tar::{Archive, EntryType};
-
-// ---------------------------------------------------------------------------
-// Data Structures (files.toml schema)
-// ---------------------------------------------------------------------------
-
-fn default_file_type() -> String {
-    "file".to_string()
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct FileRecord {
-    pub path: String, // Relative path inside package (e.g., "./usr/bin/kitty")
-    #[serde(rename = "type", default = "default_file_type")]
-    pub file_type: String, // "file" | "symlink" | "hardlink"
-    #[serde(default)]
-    pub sha256: Option<String>, // Hex representation of SHA256 hash
-    #[serde(default)]
-    pub size: Option<u64>, // File size in bytes
-    #[serde(default)]
-    pub mode: Option<String>, // UNIX file permissions (e.g., "0755" as octal string)
-    #[serde(default)]
-    pub uid: Option<u32>,
-    #[serde(default)]
-    pub gid: Option<u32>,
-    #[serde(default)]
-    pub target: Option<String>, // Link target for symlink / hardlink
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct FilesManifest {
-    #[serde(default)]
-    pub files: Vec<FileRecord>,
-}
 
 #[derive(Debug, Clone)]
 pub struct InstallReport {
@@ -63,26 +31,6 @@ pub struct RemoveReport {
     pub kept_shared_files: u64,
     pub pruned_dirs: u64,
     pub removed_paths: Vec<String>,
-}
-
-// Reuse the binary manifest type from the build module's output
-#[derive(Debug, Deserialize)]
-struct BinaryPackageManifest {
-    package: PackageInfo,
-}
-
-#[derive(Debug, Deserialize)]
-struct PackageInfo {
-    name: String,
-    version: String,
-    #[allow(dead_code)]
-    #[serde(default)]
-    description: String,
-    #[allow(dead_code)]
-    #[serde(default)]
-    dependencies: Vec<String>,
-    #[allow(dead_code)]
-    group: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -615,7 +563,7 @@ fn read_capped_entry<R: Read>(entry: &mut R, limit: usize, name: &str) -> Result
 
 struct TarMetadata {
     files_manifest: FilesManifest,
-    pkg_manifest: BinaryPackageManifest,
+    pkg_manifest: PackageManifest,
 }
 
 fn read_tar_metadata(tarball_path: &Path) -> Result<TarMetadata, String> {
@@ -669,13 +617,106 @@ fn read_tar_metadata(tarball_path: &Path) -> Result<TarMetadata, String> {
 
     let files_manifest: FilesManifest = toml::from_str(&files_toml_str)
         .map_err(|e| format!("Failed to parse meta/files.toml: {}", e))?;
-    let pkg_manifest: BinaryPackageManifest = toml::from_str(&pkg_manifest_str)
+    let pkg_manifest: PackageManifest = toml::from_str(&pkg_manifest_str)
         .map_err(|e| format!("Failed to parse meta/package.manifest: {}", e))?;
+    if pkg_manifest
+        .package
+        .name
+        .as_deref()
+        .is_none_or(|n| n.trim().is_empty())
+    {
+        return Err("meta/package.manifest is missing package.name".to_string());
+    }
 
     Ok(TarMetadata {
         files_manifest,
         pkg_manifest,
     })
+}
+
+/// Verify that a package tarball's `meta/package.manifest`, `meta/files.toml`,
+/// and every payload entry match the installer's integrity contract.
+pub fn verify_tarball_integrity(tarball_path: &Path) -> Result<(), String> {
+    let meta = read_tar_metadata(tarball_path)?;
+    let mut record_map: HashMap<String, &FileRecord> = HashMap::new();
+    for rec in &meta.files_manifest.files {
+        let clean = sanitize_rel_path(&rec.path)?;
+        record_map.insert(clean, rec);
+    }
+
+    let file = File::open(tarball_path)
+        .map_err(|e| format!("Failed to open package tarball {:?}: {}", tarball_path, e))?;
+    let gz = GzDecoder::new(file);
+    let mut archive = Archive::new(gz);
+    for entry_result in archive
+        .entries()
+        .map_err(|e| format!("Failed to read tarball entries: {}", e))?
+    {
+        let entry = entry_result.map_err(|e| format!("Failed to read tarball entry: {}", e))?;
+        let path_str = entry
+            .path()
+            .map_err(|e| format!("Failed to read entry path: {}", e))?
+            .to_string_lossy()
+            .to_string();
+        let rel_path = sanitize_rel_path(&path_str)?;
+        if rel_path.is_empty() || rel_path == "meta" || rel_path.starts_with("meta/") {
+            continue;
+        }
+        let entry_type = entry.header().entry_type();
+        if entry_type == EntryType::Directory {
+            continue;
+        }
+        let rec = record_map.get(&rel_path).copied().ok_or_else(|| {
+            format!(
+                "Package integrity failure in {}: undeclared entry '{}' not in meta/files.toml",
+                tarball_path.display(),
+                rel_path
+            )
+        })?;
+        if entry_type == EntryType::Symlink {
+            if rec.file_type != "symlink" {
+                return Err(format!(
+                    "Package integrity failure in {}: tar symlink '{}' declared as type '{}'",
+                    tarball_path.display(),
+                    rel_path,
+                    rec.file_type
+                ));
+            }
+        } else if entry_type == EntryType::Link {
+            if rec.file_type != "hardlink" {
+                return Err(format!(
+                    "Package integrity failure in {}: tar hardlink '{}' declared as type '{}'",
+                    tarball_path.display(),
+                    rel_path,
+                    rec.file_type
+                ));
+            }
+        } else if entry_type == EntryType::Regular || entry_type == EntryType::GNUSparse {
+            if rec.file_type != "file" {
+                return Err(format!(
+                    "Package integrity failure in {}: tar regular file '{}' declared as type '{}'",
+                    tarball_path.display(),
+                    rel_path,
+                    rec.file_type
+                ));
+            }
+            if rec.sha256.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                return Err(format!(
+                    "Package integrity failure in {}: missing sha256 in meta/files.toml for '{}'",
+                    tarball_path.display(),
+                    rel_path
+                ));
+            }
+        } else {
+            return Err(format!(
+                "Package integrity failure in {}: unsupported tar entry type {:?} for '{}'",
+                tarball_path.display(),
+                entry_type,
+                rel_path
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn extract_and_verify_stream<R: Read>(
@@ -757,8 +798,13 @@ pub fn apply_package_tarball(
     target_root: &Path,
 ) -> Result<InstallReport, String> {
     let meta = read_tar_metadata(tarball_path)?;
-    let pkg_name = meta.pkg_manifest.package.name.clone();
-    let pkg_version = meta.pkg_manifest.package.version.clone();
+    let pkg_name = meta
+        .pkg_manifest
+        .package
+        .name
+        .clone()
+        .ok_or_else(|| "meta/package.manifest is missing package.name".to_string())?;
+    let pkg_version = meta.pkg_manifest.package.version_string();
     validate_pkg_name(&pkg_name)?;
 
     let mut record_map: HashMap<String, &FileRecord> = HashMap::new();
@@ -1369,8 +1415,12 @@ pub fn import_tarball_stream_to_cache(
             return Err(e);
         }
     };
-    let pkg_name = meta.pkg_manifest.package.name;
-    let pkg_version = meta.pkg_manifest.package.version;
+    let pkg_version = meta.pkg_manifest.package.version_string();
+    let pkg_name = meta
+        .pkg_manifest
+        .package
+        .name
+        .ok_or_else(|| "meta/package.manifest is missing package.name".to_string())?;
     if let Err(e) = validate_pkg_name(&pkg_name) {
         let _ = fs::remove_file(&tmp_cache);
         return Err(e);
@@ -1449,13 +1499,18 @@ fn install_package_impl(
                 return Err(e);
             }
         };
-        let pkg_name = &meta.pkg_manifest.package.name;
-        let pkg_version = &meta.pkg_manifest.package.version;
+        let pkg_name = meta
+            .pkg_manifest
+            .package
+            .name
+            .as_deref()
+            .ok_or_else(|| "meta/package.manifest is missing package.name".to_string())?;
+        let pkg_version = meta.pkg_manifest.package.version_string();
         if let Err(e) = validate_pkg_name(pkg_name) {
             let _ = fs::remove_file(&tmp_cache);
             return Err(e);
         }
-        let build_id = extract_build_id(&tarball_path, pkg_name, pkg_version);
+        let build_id = extract_build_id(&tarball_path, pkg_name, &pkg_version);
         let cached_filename = format!("{}-{}-{}.tar.gz", pkg_name, pkg_version, build_id);
         let dest = pkg_cache_root.join(&cached_filename);
         if let Err(e) = fs::rename(&tmp_cache, &dest) {
@@ -1466,7 +1521,12 @@ fn install_package_impl(
     };
 
     let meta = read_tar_metadata(&cached_path)?;
-    let pkg_name = &meta.pkg_manifest.package.name;
+    let pkg_name = meta
+        .pkg_manifest
+        .package
+        .name
+        .as_deref()
+        .ok_or_else(|| "meta/package.manifest is missing package.name".to_string())?;
     validate_pkg_name(pkg_name)?;
 
     let _report = apply_package_tarball(&cached_path, rw_system_root)?;

@@ -1500,6 +1500,25 @@ mod tests {
         hp.set_cksum();
         tb.append_data(&mut hp, format!("usr/bin/{}", name), payload)
             .unwrap();
+
+        let payload_sha = {
+            use sha2::Digest;
+            let mut h = sha2::Sha256::new();
+            h.update(payload);
+            format!("{:x}", h.finalize())
+        };
+        let files_toml = format!(
+            "[[files]]\npath = \"./usr/bin/{}\"\ntype = \"file\"\nsha256 = \"{}\"\nsize = {}\nmode = \"0755\"\n",
+            name,
+            payload_sha,
+            payload.len()
+        );
+        let mut hf = tar::Header::new_gnu();
+        hf.set_size(files_toml.len() as u64);
+        hf.set_mode(0o644);
+        hf.set_cksum();
+        tb.append_data(&mut hf, "meta/files.toml", files_toml.as_bytes())
+            .unwrap();
         tb.finish().unwrap();
         drop(tb);
         compute_sha256_of_file(dest).unwrap()

@@ -1,9 +1,9 @@
 use crate::error::StraylightError;
-use crate::install::{compute_sha256_of_file, create_unique_temp_file};
+use crate::install::{compute_sha256_of_file, create_unique_temp_file, verify_tarball_integrity};
 use crate::repo::{DOMAIN_HEAD_V1, DOMAIN_TREE_V1, compute_merkle_tree_hash, validate_branch_name};
 use crate::schema::{
-    BuildProvenance, HeadManifest, ProfileDef, RepoPackage, RepoTreeManifest, load_toml,
-    write_toml_atomic,
+    BuildProvenance, HeadManifest, PackageManifest, ProfileDef, RepoPackage, RepoTreeManifest,
+    load_toml, write_toml_atomic,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use flate2::read::GzDecoder;
@@ -20,30 +20,6 @@ use tar::Archive;
 const ED25519_PKCS8_PREFIX: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
 ];
-
-#[derive(Debug, Deserialize)]
-struct PackageManifestFile {
-    package: PackageMeta,
-    #[serde(default)]
-    sources: Vec<PackageSourceEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-struct PackageSourceEntry {
-    #[serde(default)]
-    file: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct PackageMeta {
-    #[serde(default)]
-    name: Option<String>,
-    version: toml::Value,
-    #[serde(default)]
-    group: Option<String>,
-    #[serde(default)]
-    dependencies: Vec<String>,
-}
 
 #[derive(Debug, Deserialize)]
 struct ProfilesFile {
@@ -510,7 +486,7 @@ pub fn compute_recipe_sha256(pkg_dir: &Path) -> Result<String, StraylightError> 
         )));
     }
     let raw = fs::read_to_string(&manifest_path).map_err(io_err)?;
-    let parsed: PackageManifestFile = toml::from_str(&raw).map_err(|e| {
+    let parsed: PackageManifest = toml::from_str(&raw).map_err(|e| {
         StraylightError::InvalidInput(format!("Failed parsing {}: {}", manifest_path.display(), e))
     })?;
 
@@ -574,23 +550,20 @@ pub fn read_tarball_manifest_and_provenance(
             tarball_path.display()
         ))
     })?;
-    let parsed: PackageManifestFile = toml::from_str(&manifest_raw).map_err(|e| {
+    let parsed: PackageManifest = toml::from_str(&manifest_raw).map_err(|e| {
         StraylightError::InvalidInput(format!(
             "Failed parsing meta/package.manifest in {}: {}",
             tarball_path.display(),
             e
         ))
     })?;
+    let version = parsed.package.version_string();
     let name = parsed.package.name.ok_or_else(|| {
         StraylightError::InvalidInput(format!(
             "meta/package.manifest in {} missing package.name",
             tarball_path.display()
         ))
     })?;
-    let version = match parsed.package.version {
-        toml::Value::String(s) => s,
-        other => other.to_string().trim_matches('"').to_string(),
-    };
     let provenance = match build_text {
         Some(raw) => Some(toml::from_str::<BuildProvenance>(&raw).map_err(|e| {
             StraylightError::InvalidInput(format!(
@@ -631,7 +604,7 @@ fn load_all_package_manifests(
                 e
             ))
         })?;
-        let parsed: PackageManifestFile = toml::from_str(&raw).map_err(|e| {
+        let parsed: PackageManifest = toml::from_str(&raw).map_err(|e| {
             StraylightError::InvalidInput(format!(
                 "Failed parsing {}: {}",
                 manifest_path.display(),
@@ -642,11 +615,8 @@ fn load_all_package_manifests(
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| StraylightError::InvalidInput("Invalid package dir name".to_string()))?;
+        let version = parsed.package.version_string();
         let name = parsed.package.name.unwrap_or_else(|| dir_name.to_string());
-        let version = match parsed.package.version {
-            toml::Value::String(s) => s,
-            other => other.to_string().trim_matches('"').to_string(),
-        };
         manifests.insert(
             name,
             LoadedPackageManifest {
@@ -850,6 +820,7 @@ pub fn generate_repo(opts: &GenerateRepoOptions) -> Result<GenerateRepoResult, S
             else {
                 continue;
             };
+            verify_tarball_integrity(&tarball).map_err(StraylightError::Integrity)?;
             let sha256 =
                 compute_sha256_of_file(&tarball).map_err(StraylightError::TransactionFailed)?;
             let size = fs::metadata(&tarball).map_err(io_err)?.len();
@@ -873,6 +844,7 @@ pub fn generate_repo(opts: &GenerateRepoOptions) -> Result<GenerateRepoResult, S
     }
 
     for tarball in &opts.add_tarballs {
+        verify_tarball_integrity(tarball).map_err(StraylightError::Integrity)?;
         let (pkg_name, version, provenance) = read_tarball_manifest_and_provenance(tarball)?;
         let sha256 = compute_sha256_of_file(tarball).map_err(StraylightError::TransactionFailed)?;
         let size = fs::metadata(tarball).map_err(io_err)?.len();
@@ -1029,14 +1001,49 @@ packages = ["openssh"]
         let keys_dir = tmp.path().join("keys");
         fs::create_dir_all(&tarballs_dir).unwrap();
 
+        let write_valid_tb = |path: &Path, name: &str, ver: &str, prov: Option<&str>| {
+            let f = fs::File::create(path).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+            let mut tb = tar::Builder::new(enc);
+            let man = format!("[package]\nname = \"{}\"\nversion = \"{}\"\n", name, ver);
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_size(man.len() as u64);
+            h1.set_mode(0o644);
+            h1.set_cksum();
+            tb.append_data(&mut h1, "meta/package.manifest", man.as_bytes())
+                .unwrap();
+            let files = b"files = []\n";
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_size(files.len() as u64);
+            h2.set_mode(0o644);
+            h2.set_cksum();
+            tb.append_data(&mut h2, "meta/files.toml", &files[..])
+                .unwrap();
+            if let Some(p) = prov {
+                let mut h3 = tar::Header::new_gnu();
+                h3.set_size(p.len() as u64);
+                h3.set_mode(0o644);
+                h3.set_cksum();
+                tb.append_data(&mut h3, "meta/build.toml", p.as_bytes())
+                    .unwrap();
+            }
+            tb.finish().unwrap();
+        };
+
         write_manifest(&packages_dir, "musl", "base", "1.2.6", &[]);
         write_manifest(&packages_dir, "libstdc++", "base", "14.2.0", &[]);
-        fs::write(tarballs_dir.join("musl-1.2.6-1.tar.gz"), b"musl-tarball").unwrap();
-        fs::write(
-            tarballs_dir.join("libstdc++-14.2.0-1.tar.gz"),
-            b"libstdcpp-tarball",
-        )
-        .unwrap();
+        write_valid_tb(
+            &tarballs_dir.join("musl-1.2.6-1.tar.gz"),
+            "musl",
+            "1.2.6",
+            None,
+        );
+        write_valid_tb(
+            &tarballs_dir.join("libstdc++-14.2.0-1.tar.gz"),
+            "libstdc++",
+            "14.2.0",
+            None,
+        );
 
         let profiles_path = tmp.path().join("profiles.toml");
         fs::write(&profiles_path, "[profiles.core]\ngroups = [\"base\"]\n").unwrap();
@@ -1133,26 +1140,14 @@ packages = ["openssh"]
 
         // Delta generation with --base-tree and --add-tarball inherits unchanged musl/libstdc++
         let extra_tb = tmp.path().join("musl-1.2.6-new.tar.gz");
-        {
-            let f = fs::File::create(&extra_tb).unwrap();
-            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
-            let mut tb = tar::Builder::new(enc);
-            let man = b"[package]\nname = \"musl\"\nversion = \"1.2.7\"\n";
-            let mut h = tar::Header::new_gnu();
-            h.set_size(man.len() as u64);
-            h.set_mode(0o644);
-            h.set_cksum();
-            tb.append_data(&mut h, "meta/package.manifest", &man[..])
-                .unwrap();
-            let prov = b"pkg = \"musl\"\nversion = \"1.2.7\"\nrecipe_sha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nsrc_commit = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n";
-            let mut h2 = tar::Header::new_gnu();
-            h2.set_size(prov.len() as u64);
-            h2.set_mode(0o644);
-            h2.set_cksum();
-            tb.append_data(&mut h2, "meta/build.toml", &prov[..])
-                .unwrap();
-            tb.finish().unwrap();
-        }
+        write_valid_tb(
+            &extra_tb,
+            "musl",
+            "1.2.7",
+            Some(
+                "pkg = \"musl\"\nversion = \"1.2.7\"\nrecipe_sha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nsrc_commit = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n",
+            ),
+        );
         let res_pr = generate_repo(&GenerateRepoOptions {
             packages_dir,
             tarballs_dir: None,
@@ -1177,6 +1172,62 @@ packages = ["openssh"]
             Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
         );
         assert_eq!(pr_tree.packages["libstdc++"].version, "14.2.0");
+    }
+
+    #[test]
+    fn test_generate_repo_rejects_undeclared_symlink_tarball() {
+        let tmp = tempfile::tempdir().unwrap();
+        let packages_dir = tmp.path().join("packages");
+        let tarballs_dir = tmp.path().join("tarballs");
+        let output_dir = tmp.path().join("repo");
+        fs::create_dir_all(&tarballs_dir).unwrap();
+        write_manifest(&packages_dir, "base-files", "base", "1.0.0", &[]);
+
+        let bad_tb = tarballs_dir.join("base-files-1.0.0-1.tar.gz");
+        {
+            let f = fs::File::create(&bad_tb).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+            let mut tb = tar::Builder::new(enc);
+            let man = b"[package]\nname = \"base-files\"\nversion = \"1.0.0\"\n";
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_size(man.len() as u64);
+            h1.set_mode(0o644);
+            h1.set_cksum();
+            tb.append_data(&mut h1, "meta/package.manifest", &man[..])
+                .unwrap();
+            let files = b"files = []\n";
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_size(files.len() as u64);
+            h2.set_mode(0o644);
+            h2.set_cksum();
+            tb.append_data(&mut h2, "meta/files.toml", &files[..])
+                .unwrap();
+            let mut h3 = tar::Header::new_gnu();
+            h3.set_entry_type(tar::EntryType::Symlink);
+            h3.set_size(0);
+            h3.set_mode(0o777);
+            h3.set_cksum();
+            tb.append_link(&mut h3, "etc/os-release", "../usr/lib/os-release")
+                .unwrap();
+            tb.finish().unwrap();
+        }
+
+        let profiles_path = tmp.path().join("profiles.toml");
+        fs::write(&profiles_path, "[profiles.core]\ngroups = [\"base\"]\n").unwrap();
+
+        let err = generate_repo(&GenerateRepoOptions {
+            packages_dir,
+            tarballs_dir: Some(tarballs_dir),
+            profiles_path,
+            output_dir,
+            branch: "main".to_string(),
+            copy_artifacts: false,
+            signing_key: None,
+            base_tree: None,
+            add_tarballs: vec![],
+        })
+        .unwrap_err();
+        assert!(err.message().contains("undeclared entry 'etc/os-release'"));
     }
 
     #[test]
