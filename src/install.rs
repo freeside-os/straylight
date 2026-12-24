@@ -39,6 +39,7 @@ pub struct FileRecord {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FilesManifest {
+    #[serde(default)]
     pub files: Vec<FileRecord>,
 }
 
@@ -75,8 +76,10 @@ struct PackageInfo {
     name: String,
     version: String,
     #[allow(dead_code)]
+    #[serde(default)]
     description: String,
     #[allow(dead_code)]
+    #[serde(default)]
     dependencies: Vec<String>,
     #[allow(dead_code)]
     group: Option<String>,
