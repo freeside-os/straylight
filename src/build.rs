@@ -80,7 +80,16 @@ fn run_sandbox_build(
     let sandbox_tarball = builder_root.join("sandbox-root.tgz");
     let sandbox_dir = builder_root.join("sandbox");
 
-    if !sandbox_dir.exists() {
+    if !sandbox_dir.join("usr/bin").is_dir() {
+        if sandbox_dir.exists() {
+            println!("Detected incomplete sandbox directory; cleaning before re-extraction...");
+            fs::remove_dir_all(&sandbox_dir).map_err(|e| {
+                format!(
+                    "Failed to remove incomplete sandbox directory {:?}: {}",
+                    sandbox_dir, e
+                )
+            })?;
+        }
         if sandbox_tarball.exists() {
             println!(
                 "Sandbox directory not found. Extracting from {:?}...",
@@ -161,10 +170,8 @@ fn run_sandbox_build(
         .map_err(|e| format!("Failed to create meta dir {:?}: {}", meta_dir, e))?;
     fs::create_dir_all(&logs_dir)
         .map_err(|e| format!("Failed to create logs dir {:?}: {}", logs_dir, e))?;
-    if keep_sandbox {
-        fs::create_dir_all(&workspace_dir)
-            .map_err(|e| format!("Failed to create workspace dir {:?}: {}", workspace_dir, e))?;
-    }
+    fs::create_dir_all(&workspace_dir)
+        .map_err(|e| format!("Failed to create workspace dir {:?}: {}", workspace_dir, e))?;
 
     // Evict stale PEX cache inside sandbox before build.
     // The nspawn container sets PEX_ROOT=/tmp/pex_build, so that's where
@@ -208,6 +215,7 @@ fn run_sandbox_build(
     if !keep_sandbox {
         println!("=== [straylight] Cleaning up sandbox directory ===");
         let _ = fs::remove_dir_all(&sandbox_dir);
+        let _ = fs::remove_dir_all(&workspace_dir);
     }
 
     if !status.success() {
@@ -264,14 +272,10 @@ fn build_fstools_nspawn_command(
             escape_bind_path(&logs_dir)
         ));
 
-    if keep_sandbox {
-        cmd.arg("--bind").arg(format!(
-            "{}:/workspace/build/workspace",
-            escape_bind_path(&workspace_dir)
-        ));
-    } else {
-        cmd.arg("--tmpfs=/workspace/build/workspace");
-    }
+    cmd.arg("--bind").arg(format!(
+        "{}:/workspace/build/workspace",
+        escape_bind_path(&workspace_dir)
+    ));
 
     cmd.arg("--bind")
         .arg(format!(
@@ -389,12 +393,13 @@ mod tests {
         let d_idx = args.iter().position(|r| r == "-D").unwrap();
         assert_eq!(args[d_idx + 1], "/tmp/sandbox");
 
-        // Check binds: recipes read-only, scoped build sub-mounts, tmpfs workspace when !keep_sandbox
+        // Check binds: recipes read-only, scoped build sub-mounts, disk-backed workspace
         assert!(args.contains(&"--bind-ro".to_string()));
         assert!(args.contains(&"/tmp/packages:/workspace/packages".to_string()));
         assert!(args.contains(&"/tmp/build/meta:/workspace/build/meta".to_string()));
         assert!(args.contains(&"/tmp/build/logs:/workspace/build/logs".to_string()));
-        assert!(args.contains(&"--tmpfs=/workspace/build/workspace".to_string()));
+        assert!(args.contains(&"/tmp/build/workspace:/workspace/build/workspace".to_string()));
+        assert!(!args.contains(&"--tmpfs=/workspace/build/workspace".to_string()));
         assert!(!args.contains(&"/tmp/build:/workspace/build".to_string()));
         assert!(args.contains(&"/tmp/packages_output:/workspace/packages_output".to_string()));
 
@@ -454,12 +459,13 @@ mod tests {
         let d_idx = args.iter().position(|r| r == "-D").unwrap();
         assert_eq!(args[d_idx + 1], "/tmp/sandbox");
 
-        // Check binds: recipes read-only, scoped build sub-mounts, tmpfs workspace when !keep_sandbox
+        // Check binds: recipes read-only, scoped build sub-mounts, disk-backed workspace
         assert!(args.contains(&"--bind-ro".to_string()));
         assert!(args.contains(&"/tmp/packages:/workspace/packages".to_string()));
         assert!(args.contains(&"/tmp/build/meta:/workspace/build/meta".to_string()));
         assert!(args.contains(&"/tmp/build/logs:/workspace/build/logs".to_string()));
-        assert!(args.contains(&"--tmpfs=/workspace/build/workspace".to_string()));
+        assert!(args.contains(&"/tmp/build/workspace:/workspace/build/workspace".to_string()));
+        assert!(!args.contains(&"--tmpfs=/workspace/build/workspace".to_string()));
         assert!(!args.contains(&"/tmp/build:/workspace/build".to_string()));
         assert!(args.contains(&"/tmp/packages_output:/workspace/packages_output".to_string()));
 
