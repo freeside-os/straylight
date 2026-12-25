@@ -150,10 +150,18 @@ fn expand_trigger_invocations(
 fn build_trigger_command(staging_root: &Path, argv: &[String]) -> Command {
     let mut cmd = if Path::new("/usr/bin/unshare").exists() {
         let mut c = Command::new("/usr/bin/unshare");
-        c.args(["--net", "--ipc", "--uts"])
-            .arg(format!("--root={}", staging_root.display()))
-            .arg("--")
-            .args(argv);
+        c.args([
+            "--mount",
+            "--pid",
+            "--fork",
+            "--mount-proc",
+            "--net",
+            "--ipc",
+            "--uts",
+        ])
+        .arg(format!("--root={}", staging_root.display()))
+        .arg("--")
+        .args(argv);
         c
     } else {
         let mut c = Command::new("chroot");
@@ -191,6 +199,8 @@ pub fn run_matching_triggers(
             if !staging_root.join(bin_rel).exists() {
                 continue;
             }
+            fs::create_dir_all(staging_root.join("proc"))
+                .map_err(|e| format!("Failed creating proc mountpoint for triggers: {}", e))?;
             for argv in &invocations {
                 let out = build_trigger_command(staging_root, argv)
                     .output()
@@ -292,5 +302,41 @@ mod tests {
         )
         .unwrap();
         assert!(load_triggers(dir).is_err());
+    }
+
+    #[test]
+    fn test_build_trigger_command_mounts_proc_in_unshare() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let argv = vec![
+            "/usr/bin/systemd-hwdb".to_string(),
+            "--usr".to_string(),
+            "update".to_string(),
+        ];
+        let cmd = build_trigger_command(dir, &argv);
+        if Path::new("/usr/bin/unshare").exists() {
+            assert_eq!(cmd.get_program(), "/usr/bin/unshare");
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                args,
+                vec![
+                    "--mount",
+                    "--pid",
+                    "--fork",
+                    "--mount-proc",
+                    "--net",
+                    "--ipc",
+                    "--uts",
+                    &format!("--root={}", dir.display()),
+                    "--",
+                    "/usr/bin/systemd-hwdb",
+                    "--usr",
+                    "update",
+                ]
+            );
+        }
     }
 }
