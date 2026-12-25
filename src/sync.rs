@@ -537,8 +537,31 @@ impl<B: SystemBackend> SyncEngine<B> {
     pub fn status(&self) -> Result<StatusResult, StraylightError> {
         let desired: DesiredConfig = load_toml_or_default(&self.paths.packages_toml)
             .map_err(StraylightError::TransactionFailed)?;
-        let (active_subvolume, _default_subvol, installed) =
-            self.load_effective_installed_state()?;
+        let active_subvolume = self
+            .backend
+            .active_subvolume()
+            .unwrap_or_else(|_| "unknown".to_string());
+        let default_subvol = self
+            .backend
+            .default_subvolume()
+            .unwrap_or_else(|_| active_subvolume.clone());
+        let booted_state: InstalledState = load_toml_or_default(&self.paths.state_toml)
+            .map_err(StraylightError::TransactionFailed)?;
+
+        let reboot_required = default_subvol != active_subvolume;
+        let (pending_subvolume, pending_tree, pending_profile, installed) = if reboot_required {
+            let staged_state = self
+                .backend
+                .read_generation_state(&default_subvol)
+                .ok()
+                .flatten();
+            let p_tree = staged_state.as_ref().map(|s| s.tree.clone());
+            let p_profile = staged_state.as_ref().map(|s| s.profile.clone());
+            let effective = staged_state.unwrap_or_else(|| booted_state.clone());
+            (Some(default_subvol), p_tree, p_profile, effective)
+        } else {
+            (None, None, None, booted_state.clone())
+        };
 
         let pinned_tree = desired
             .system
@@ -607,12 +630,16 @@ impl<B: SystemBackend> SyncEngine<B> {
 
         Ok(StatusResult {
             active_subvolume,
-            active_tree: installed.tree,
-            active_profile: installed.profile,
+            active_tree: booted_state.tree,
+            active_profile: booted_state.profile,
             desired_profile: desired.system.profile,
             pinned_tree,
             desired_apps: desired.packages.apps,
             drift_detected,
+            pending_subvolume,
+            pending_tree,
+            pending_profile,
+            reboot_required,
         })
     }
 
@@ -2498,5 +2525,80 @@ mod tests {
         let engine = SyncEngine::new(paths, backend);
         let st = engine.status().unwrap();
         assert!(st.drift_detected);
+        assert!(!st.reboot_required);
+    }
+
+    #[test]
+    fn test_status_reports_pending_generation_and_reboot_required() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let pool_dir = dir.join("pool");
+        let mut backend = MockBackend::new(pool_dir.clone(), "@rootfs_gen0");
+        fs::create_dir_all(pool_dir.join("@rootfs.next")).unwrap();
+        backend
+            .commit_generation("@rootfs_1_abc")
+            .expect("set default subvol");
+
+        let paths = SyncPaths {
+            packages_toml: dir.join("etc/freeside/packages.toml"),
+            repos_toml: dir.join("etc/freeside/repos.toml"),
+            state_toml: pool_dir.join("@rootfs_gen0/usr/lib/freeside/state.toml"),
+            cache_dir: dir.join("var/cache/straylight/packages"),
+            sync_state_wal: dir.join("var/lib/straylight/sync-state.toml"),
+            boot_uki_dir: dir.join("boot/EFI/freeside"),
+            boot_entries_dir: dir.join("boot/loader/entries"),
+            lock_file: dir.join("run/straylight/sync.lock"),
+        };
+
+        write_toml_atomic(
+            &paths.state_toml,
+            &InstalledState {
+                branch: "main".to_string(),
+                tree: "gen0".to_string(),
+                profile: "core".to_string(),
+                synced_at: "0".to_string(),
+                desired_apps: vec![],
+                local_overrides: BTreeMap::new(),
+                packages: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        write_toml_atomic(
+            &pool_dir.join("@rootfs_1_abc/usr/lib/freeside/state.toml"),
+            &InstalledState {
+                branch: "main".to_string(),
+                tree: "abc123".to_string(),
+                profile: "server".to_string(),
+                synced_at: "1".to_string(),
+                desired_apps: vec![],
+                local_overrides: BTreeMap::new(),
+                packages: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        write_toml_atomic(
+            &paths.packages_toml,
+            &DesiredConfig {
+                system: SystemConfig {
+                    profile: "server".to_string(),
+                    branch: Some("main".to_string()),
+                    tree: None,
+                    repo: None,
+                },
+                packages: DesiredPackages::default(),
+            },
+        )
+        .unwrap();
+
+        let engine = SyncEngine::new(paths, backend);
+        let st = engine.status().unwrap();
+        assert_eq!(st.active_subvolume, "@rootfs_gen0");
+        assert_eq!(st.active_profile, "core");
+        assert_eq!(st.active_tree, "gen0");
+        assert_eq!(st.pending_subvolume.as_deref(), Some("@rootfs_1_abc"));
+        assert_eq!(st.pending_profile.as_deref(), Some("server"));
+        assert_eq!(st.pending_tree.as_deref(), Some("abc123"));
+        assert!(st.reboot_required);
+        assert!(!st.drift_detected);
     }
 }

@@ -309,6 +309,33 @@ fn run_status(as_json: bool) -> Result<(), String> {
             style(st.active_tree.clone()).dim()
         }
     );
+    if st.reboot_required
+        && let Some(pending_subvol) = &st.pending_subvolume
+    {
+        println!(
+            "{:<18} {}",
+            style("Pending Subvolume:").bold(),
+            style(format!("{} (reboot required)", pending_subvol))
+                .yellow()
+                .bold()
+        );
+        if let Some(pending_profile) = &st.pending_profile {
+            println!(
+                "{:<18} {}",
+                style("Pending Profile:").bold(),
+                pending_profile
+            );
+        }
+        if let Some(pending_tree) = &st.pending_tree
+            && !pending_tree.is_empty()
+        {
+            println!(
+                "{:<18} {}",
+                style("Pending Tree:").bold(),
+                style(pending_tree).dim()
+            );
+        }
+    }
     if let Some(pin) = &st.pinned_tree {
         println!(
             "{:<18} {}",

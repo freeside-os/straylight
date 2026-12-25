@@ -74,6 +74,14 @@ pub struct StatusResult {
     pub pinned_tree: Option<String>,
     pub desired_apps: Vec<String>,
     pub drift_detected: bool,
+    #[serde(default)]
+    pub pending_subvolume: Option<String>,
+    #[serde(default)]
+    pub pending_tree: Option<String>,
+    #[serde(default)]
+    pub pending_profile: Option<String>,
+    #[serde(default)]
+    pub reboot_required: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -529,6 +537,10 @@ mod tests {
                         pinned_tree: None,
                         desired_apps: vec![],
                         drift_detected: false,
+                        pending_subvolume: None,
+                        pending_tree: None,
+                        pending_profile: None,
+                        reboot_required: false,
                     }
                 }),
                 false,

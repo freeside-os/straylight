@@ -32,7 +32,11 @@ type StatusResult (
     desired_profile: string,
     pinned_tree: ?string,
     desired_apps: []string,
-    drift_detected: bool
+    drift_detected: bool,
+    pending_subvolume: ?string,
+    pending_tree: ?string,
+    pending_profile: ?string,
+    reboot_required: bool
 )
 
 type LocalImportResult (
