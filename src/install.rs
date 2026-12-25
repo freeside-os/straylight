@@ -461,14 +461,32 @@ fn ensure_contained_parent(target_root: &Path, dest_path: &Path) -> Result<(), S
     Ok(())
 }
 
-fn relocate_etc_path(rel_path: &str) -> String {
-    if rel_path == "etc" {
-        "usr/share/freeside/etc".to_string()
-    } else if let Some(rest) = rel_path.strip_prefix("etc/") {
-        format!("usr/share/freeside/etc/{}", rest)
-    } else {
-        rel_path.to_string()
+fn is_usrmerge_compat_link(rel_path: &str) -> bool {
+    matches!(
+        rel_path,
+        "bin" | "sbin" | "lib" | "lib64" | "usr/lib64" | "usr/sbin"
+    )
+}
+
+fn relocate_install_path(rel_path: &str) -> String {
+    const PREFIX_MAP: &[(&str, &str)] = &[
+        ("etc", "usr/share/freeside/etc"),
+        ("usr/sbin", "usr/bin"),
+        ("sbin", "usr/bin"),
+        ("bin", "usr/bin"),
+        ("usr/lib64", "usr/lib"),
+        ("lib64", "usr/lib"),
+        ("lib", "usr/lib"),
+    ];
+    for (src, dst) in PREFIX_MAP {
+        if rel_path == *src {
+            return (*dst).to_string();
+        }
+        if let Some(rest) = rel_path.strip_prefix(src).and_then(|s| s.strip_prefix('/')) {
+            return format!("{}/{}", dst, rest);
+        }
     }
+    rel_path.to_string()
 }
 
 pub fn create_unique_temp_file(dest_path: &Path) -> Result<(PathBuf, File), String> {
@@ -841,10 +859,14 @@ pub fn apply_package_tarball(
             continue;
         }
 
-        let relocated = relocate_etc_path(&rel_path);
+        let entry_type = entry.header().entry_type();
+        if entry_type == EntryType::Symlink && is_usrmerge_compat_link(&rel_path) {
+            continue;
+        }
+
+        let relocated = relocate_install_path(&rel_path);
         let dest_path = target_root.join(&relocated);
         ensure_contained_parent(target_root, &dest_path)?;
-        let entry_type = entry.header().entry_type();
 
         if entry_type == EntryType::Directory {
             if let Ok(m) = fs::symlink_metadata(&dest_path) {
@@ -958,7 +980,7 @@ pub fn apply_package_tarball(
                 .map_err(|e| format!("Failed to read hardlink target for {}: {}", rel_path, e))?
                 .ok_or_else(|| format!("Hardlink '{}' has no link target", rel_path))?;
             let target_sanitized = sanitize_rel_path(&link_target_raw.to_string_lossy())?;
-            let target_rel = relocate_etc_path(&target_sanitized);
+            let target_rel = relocate_install_path(&target_sanitized);
             let target_abs = target_root.join(&target_rel);
             ensure_contained_parent(target_root, &target_abs)?;
             deferred_hardlinks.push((dest_path, target_abs));
@@ -1101,7 +1123,7 @@ pub fn apply_package_tarball(
             .map_err(|e| format!("Failed to read existing {:?}: {}", db_path, e))?;
         let mut to_retire: Vec<String> = Vec::new();
         for line in old_raw.lines() {
-            let rel = sanitize_rel_path(line.trim())?;
+            let rel = relocate_install_path(&sanitize_rel_path(line.trim())?);
             if !rel.is_empty() && !owned_files.contains(&rel) {
                 to_retire.push(rel);
             }
@@ -1163,7 +1185,7 @@ fn collect_other_pkg_files(db_dir: &Path, exclude_pkg: &str) -> Result<HashSet<S
                 if let Ok(norm) = sanitize_rel_path(line.trim())
                     && !norm.is_empty()
                 {
-                    shared_paths.insert(norm);
+                    shared_paths.insert(relocate_install_path(&norm));
                 }
             }
         }
@@ -1227,7 +1249,7 @@ pub fn remove_package(pkg_name: &str, target_root: &Path) -> Result<RemoveReport
     let mut removed_paths: Vec<String> = Vec::new();
 
     for line in pkg_files_raw.lines() {
-        let rel = sanitize_rel_path(line.trim())?;
+        let rel = relocate_install_path(&sanitize_rel_path(line.trim())?);
         if rel.is_empty() {
             continue;
         }
@@ -2852,6 +2874,109 @@ gid = 0
         let dir_fd = File::open(&dir).unwrap();
         let err = import_tarball_stream_to_cache(dir_fd, "pkg.tar.gz", &cache).unwrap_err();
         assert!(err.contains("regular file"), "got: {}", err);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_relocate_install_path_normalizes_etc_and_usrmerge() {
+        assert_eq!(relocate_install_path("etc"), "usr/share/freeside/etc");
+        assert_eq!(
+            relocate_install_path("etc/os-release"),
+            "usr/share/freeside/etc/os-release"
+        );
+        assert_eq!(relocate_install_path("usr/sbin"), "usr/bin");
+        assert_eq!(relocate_install_path("usr/sbin/getcap"), "usr/bin/getcap");
+        assert_eq!(relocate_install_path("sbin/init"), "usr/bin/init");
+        assert_eq!(relocate_install_path("bin/sh"), "usr/bin/sh");
+        assert_eq!(
+            relocate_install_path("usr/lib64/libc.so"),
+            "usr/lib/libc.so"
+        );
+        assert_eq!(relocate_install_path("lib64/ld.so"), "usr/lib/ld.so");
+        assert_eq!(relocate_install_path("lib/libfoo.so"), "usr/lib/libfoo.so");
+        assert_eq!(relocate_install_path("usr/bin/ls"), "usr/bin/ls");
+        assert_eq!(relocate_install_path("usr/share/doc/a"), "usr/share/doc/a");
+    }
+
+    #[test]
+    fn test_install_usrmerge_usr_sbin_into_symlinked_rootfs() {
+        let dir = make_test_dir("usrmerge_sbin");
+        let root = dir.join("rootfs");
+        fs::create_dir_all(root.join("usr/bin")).unwrap();
+        fs::create_dir_all(root.join("usr/lib/freeside/db")).unwrap();
+        std::os::unix::fs::symlink("bin", root.join("usr/sbin")).unwrap();
+
+        // Simulate a legacy .files ledger written before usr-merge normalization.
+        fs::write(
+            root.join("usr/lib/freeside/db/libcap.files"),
+            "usr/sbin/getcap\n",
+        )
+        .unwrap();
+
+        let (uid, gid) = test_uid_gid();
+        let content = b"getcap-bin";
+        let h = format!("{:x}", Sha256::digest(content));
+        let files_toml = format!(
+            "[[files]]\npath = \"./usr/sbin/getcap\"\ntype = \"file\"\nsha256 = \"{}\"\nsize = {}\nmode = \"0755\"\nuid = {}\ngid = {}\n",
+            h,
+            content.len(),
+            uid,
+            gid
+        );
+        let manifest = "[package]\nname = \"libcap\"\nversion = \"2.78\"\ndescription = \"x\"\ndependencies = []\n";
+
+        let tb = dir.join("libcap-2.78-1.tar.gz");
+        {
+            let out_file = File::create(&tb).unwrap();
+            let enc = GzEncoder::new(out_file, Compression::fast());
+            let mut builder = tar::Builder::new(enc);
+            for (n, d) in [
+                ("meta/package.manifest", manifest.as_bytes()),
+                ("meta/files.toml", files_toml.as_bytes()),
+            ] {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(d.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, n, d).unwrap();
+            }
+            let mut dir_hdr = tar::Header::new_gnu();
+            dir_hdr.set_entry_type(EntryType::Directory);
+            dir_hdr.set_mode(0o755);
+            dir_hdr.set_size(0);
+            dir_hdr.set_cksum();
+            builder
+                .append_data(&mut dir_hdr, "usr/sbin", &[][..])
+                .unwrap();
+
+            let mut file_hdr = tar::Header::new_gnu();
+            file_hdr.set_size(content.len() as u64);
+            file_hdr.set_mode(0o755);
+            file_hdr.set_cksum();
+            builder
+                .append_data(&mut file_hdr, "usr/sbin/getcap", &content[..])
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let report = apply_package_tarball(&tb, &root).unwrap();
+        assert_eq!(report.owned_files, vec!["usr/bin/getcap".to_string()]);
+        assert!(report.retired_files.is_empty());
+        assert_eq!(
+            fs::read(root.join("usr/bin/getcap")).unwrap(),
+            b"getcap-bin"
+        );
+        assert!(
+            fs::symlink_metadata(root.join("usr/sbin"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("usr/lib/freeside/db/libcap.files")).unwrap(),
+            "usr/bin/getcap\n"
+        );
 
         fs::remove_dir_all(&dir).unwrap();
     }
