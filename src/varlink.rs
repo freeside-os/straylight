@@ -53,6 +53,78 @@ pub struct ProgressEvent {
     pub total: Option<u64>,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct PackageChange {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub cached: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct RepoStatusInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_url: Option<String>,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_remote_tree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_remote_updated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_at: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct PendingChanges {
+    #[serde(default)]
+    pub add_packages: Vec<String>,
+    #[serde(default)]
+    pub remove_packages: Vec<String>,
+    #[serde(default)]
+    pub local_add: Vec<String>,
+    #[serde(default)]
+    pub local_update: Vec<String>,
+    #[serde(default)]
+    pub local_remove: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_to: Option<String>,
+}
+
+impl PendingChanges {
+    pub fn is_empty(&self) -> bool {
+        self.add_packages.is_empty()
+            && self.remove_packages.is_empty()
+            && self.local_add.is_empty()
+            && self.local_update.is_empty()
+            && self.local_remove.is_empty()
+            && self.profile_to.is_none()
+            && self.branch_to.is_none()
+            && self.tree_to.is_none()
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SyncResult {
     pub changed: bool,
@@ -63,6 +135,28 @@ pub struct SyncResult {
     pub updated: Vec<String>,
     pub uki_updated: bool,
     pub reboot_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_tree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_branch: Option<String>,
+    #[serde(default)]
+    pub installed_details: Vec<PackageChange>,
+    #[serde(default)]
+    pub updated_details: Vec<PackageChange>,
+    #[serde(default)]
+    pub removed_details: Vec<PackageChange>,
+    #[serde(default)]
+    pub download_bytes: u64,
+    #[serde(default)]
+    pub download_packages: u64,
+    #[serde(default)]
+    pub cached_packages: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -82,12 +176,154 @@ pub struct StatusResult {
     pub pending_profile: Option<String>,
     #[serde(default)]
     pub reboot_required: bool,
+    #[serde(default)]
+    pub active_branch: String,
+    #[serde(default)]
+    pub active_synced_at: Option<String>,
+    #[serde(default)]
+    pub active_package_count: u64,
+    #[serde(default)]
+    pub pending_branch: Option<String>,
+    #[serde(default)]
+    pub pending_synced_at: Option<String>,
+    #[serde(default)]
+    pub pending_package_count: Option<u64>,
+    #[serde(default)]
+    pub pending_gen_added: Vec<String>,
+    #[serde(default)]
+    pub pending_gen_updated: Vec<String>,
+    #[serde(default)]
+    pub pending_gen_removed: Vec<String>,
+    #[serde(default)]
+    pub repo: Option<RepoStatusInfo>,
+    #[serde(default)]
+    pub pending_changes: PendingChanges,
+    #[serde(default)]
+    pub update_available: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct PruneResult {
     pub removed_generations: Vec<String>,
     pub freed_bytes: u64,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub generations_freed_bytes: u64,
+    #[serde(default)]
+    pub boot_freed_bytes: u64,
+    #[serde(default)]
+    pub cache_freed_bytes: u64,
+    #[serde(default)]
+    pub removed_boot_entries: Vec<String>,
+    #[serde(default)]
+    pub removed_ukis: Vec<String>,
+    #[serde(default)]
+    pub removed_cache_files: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct GenerationInfo {
+    pub name: String,
+    pub number: u64,
+    #[serde(default)]
+    pub is_running: bool,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub is_pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
+    #[serde(default)]
+    pub package_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<String>,
+    #[serde(default)]
+    pub has_boot_entry: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive_bytes: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct OrphanReport {
+    #[serde(default)]
+    pub staging_subvolume: bool,
+    #[serde(default)]
+    pub stale_wal: bool,
+    #[serde(default)]
+    pub orphan_boot_entries: Vec<String>,
+    #[serde(default)]
+    pub unreferenced_ukis: Vec<String>,
+    #[serde(default)]
+    pub tmp_files: u64,
+}
+
+impl OrphanReport {
+    pub fn is_empty(&self) -> bool {
+        !self.staging_subvolume
+            && !self.stale_wal
+            && self.orphan_boot_entries.is_empty()
+            && self.unreferenced_ukis.is_empty()
+            && self.tmp_files == 0
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct GenerationListResult {
+    pub generations: Vec<GenerationInfo>,
+    #[serde(default)]
+    pub total_exclusive_bytes: u64,
+    #[serde(default)]
+    pub cache_bytes: u64,
+    #[serde(default)]
+    pub cache_files: u64,
+    #[serde(default)]
+    pub orphans: OrphanReport,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct GenerationDiffResult {
+    pub from: String,
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_tree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_tree: Option<String>,
+    #[serde(default)]
+    pub added: Vec<PackageChange>,
+    #[serde(default)]
+    pub updated: Vec<PackageChange>,
+    #[serde(default)]
+    pub removed: Vec<PackageChange>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct RollbackResult {
+    pub generation: String,
+    pub previous_default: String,
+    pub reboot_required: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct PinResult {
+    pub generation: String,
+    pub pinned: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -331,11 +567,84 @@ impl VarlinkClient {
     }
 
     pub fn prune(&mut self, keep: u64, recover_only: bool) -> Result<PruneResult, String> {
+        self.prune_with_options(keep, recover_only, false, None, false)
+    }
+
+    pub fn prune_with_options(
+        &mut self,
+        keep: u64,
+        recover_only: bool,
+        dry_run: bool,
+        older_than_secs: Option<u64>,
+        clean_cache: bool,
+    ) -> Result<PruneResult, String> {
         let val = self.call_raw(
             "org.freeside.straylight.Prune",
-            serde_json::json!({ "keep": keep, "recover_only": recover_only }),
+            serde_json::json!({
+                "keep": keep,
+                "recover_only": recover_only,
+                "dry_run": dry_run,
+                "older_than_secs": older_than_secs,
+                "clean_cache": clean_cache,
+            }),
         )?;
         serde_json::from_value(val).map_err(|e| format!("Invalid PruneResult: {}", e))
+    }
+
+    pub fn list_generations(&mut self) -> Result<GenerationListResult, String> {
+        let val = self.call_raw(
+            "org.freeside.straylight.ListGenerations",
+            serde_json::json!({}),
+        )?;
+        let res_val = val.get("result").cloned().unwrap_or(val);
+        serde_json::from_value(res_val).map_err(|e| format!("Invalid GenerationListResult: {}", e))
+    }
+
+    pub fn diff_generations(
+        &mut self,
+        from: &str,
+        to: Option<&str>,
+    ) -> Result<GenerationDiffResult, String> {
+        let val = self.call_raw(
+            "org.freeside.straylight.DiffGenerations",
+            serde_json::json!({ "from": from, "to": to }),
+        )?;
+        let diff_val = val.get("diff").cloned().unwrap_or(val);
+        serde_json::from_value(diff_val).map_err(|e| format!("Invalid GenerationDiffResult: {}", e))
+    }
+
+    pub fn pin_generation(&mut self, generation: &str, pinned: bool) -> Result<PinResult, String> {
+        let val = self.call_raw(
+            "org.freeside.straylight.PinGeneration",
+            serde_json::json!({ "generation": generation, "pinned": pinned }),
+        )?;
+        let res_val = val.get("result").cloned().unwrap_or(val);
+        serde_json::from_value(res_val).map_err(|e| format!("Invalid PinResult: {}", e))
+    }
+
+    pub fn remove_generations(
+        &mut self,
+        generations: &[String],
+        dry_run: bool,
+    ) -> Result<PruneResult, String> {
+        let val = self.call_raw(
+            "org.freeside.straylight.RemoveGenerations",
+            serde_json::json!({ "generations": generations, "dry_run": dry_run }),
+        )?;
+        let res_val = val.get("result").cloned().unwrap_or(val);
+        serde_json::from_value(res_val).map_err(|e| format!("Invalid PruneResult: {}", e))
+    }
+
+    pub fn rollback_generation(
+        &mut self,
+        generation: Option<&str>,
+    ) -> Result<RollbackResult, String> {
+        let val = self.call_raw(
+            "org.freeside.straylight.RollbackGeneration",
+            serde_json::json!({ "generation": generation }),
+        )?;
+        let res_val = val.get("result").cloned().unwrap_or(val);
+        serde_json::from_value(res_val).map_err(|e| format!("Invalid RollbackResult: {}", e))
     }
 
     pub fn import_local_package(
@@ -445,6 +754,17 @@ mod tests {
                             updated: vec![],
                             uki_updated: false,
                             reboot_required: true,
+                            branch: Some("main".to_string()),
+                            profile: Some("core".to_string()),
+                            previous_tree: None,
+                            previous_profile: None,
+                            previous_branch: None,
+                            installed_details: vec![],
+                            updated_details: vec![],
+                            removed_details: vec![],
+                            download_bytes: 0,
+                            download_packages: 0,
+                            cached_packages: 0,
                         }
                     }),
                     false,
@@ -474,6 +794,11 @@ mod tests {
             "method RemovePackages(",
             "method Sync(",
             "method Prune(",
+            "method ListGenerations(",
+            "method DiffGenerations(",
+            "method PinGeneration(",
+            "method RemoveGenerations(",
+            "method RollbackGeneration(",
         ] {
             assert!(
                 INTERFACE_DESCRIPTION.contains(method),
@@ -541,6 +866,18 @@ mod tests {
                         pending_tree: None,
                         pending_profile: None,
                         reboot_required: false,
+                        active_branch: "main".to_string(),
+                        active_synced_at: None,
+                        active_package_count: 0,
+                        pending_branch: None,
+                        pending_synced_at: None,
+                        pending_package_count: None,
+                        pending_gen_added: vec![],
+                        pending_gen_updated: vec![],
+                        pending_gen_removed: vec![],
+                        repo: None,
+                        pending_changes: PendingChanges::default(),
+                        update_available: false,
                     }
                 }),
                 false,

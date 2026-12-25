@@ -14,6 +14,39 @@ type ProgressEvent (
     total: ?int
 )
 
+type PackageChange (
+    name: string,
+    old_version: ?string,
+    new_version: ?string,
+    size: ?int,
+    source: string,
+    cached: bool
+)
+
+type RepoStatusInfo (
+    repo_url: ?string,
+    branch: string,
+    last_checked_at: ?string,
+    last_remote_tree: ?string,
+    last_remote_updated_at: ?string,
+    last_error: ?string,
+    last_error_at: ?string
+)
+
+type PendingChanges (
+    add_packages: []string,
+    remove_packages: []string,
+    local_add: []string,
+    local_update: []string,
+    local_remove: []string,
+    profile_from: ?string,
+    profile_to: ?string,
+    branch_from: ?string,
+    branch_to: ?string,
+    tree_from: ?string,
+    tree_to: ?string
+)
+
 type SyncResult (
     changed: bool,
     generation: ?string,
@@ -22,7 +55,18 @@ type SyncResult (
     removed: []string,
     updated: []string,
     uki_updated: bool,
-    reboot_required: bool
+    reboot_required: bool,
+    branch: ?string,
+    profile: ?string,
+    previous_tree: ?string,
+    previous_profile: ?string,
+    previous_branch: ?string,
+    installed_details: []PackageChange,
+    updated_details: []PackageChange,
+    removed_details: []PackageChange,
+    download_bytes: int,
+    download_packages: int,
+    cached_packages: int
 )
 
 type StatusResult (
@@ -36,7 +80,19 @@ type StatusResult (
     pending_subvolume: ?string,
     pending_tree: ?string,
     pending_profile: ?string,
-    reboot_required: bool
+    reboot_required: bool,
+    active_branch: string,
+    active_synced_at: ?string,
+    active_package_count: int,
+    pending_branch: ?string,
+    pending_synced_at: ?string,
+    pending_package_count: ?int,
+    pending_gen_added: []string,
+    pending_gen_updated: []string,
+    pending_gen_removed: []string,
+    repo: ?RepoStatusInfo,
+    pending_changes: PendingChanges,
+    update_available: bool
 )
 
 type LocalImportResult (
@@ -46,12 +102,87 @@ type LocalImportResult (
     cached_path: string
 )
 
+type GenerationInfo (
+    name: string,
+    number: int,
+    is_running: bool,
+    is_default: bool,
+    is_pinned: bool,
+    created_at: ?string,
+    profile: ?string,
+    branch: ?string,
+    tree: ?string,
+    package_count: int,
+    kernel: ?string,
+    has_boot_entry: bool,
+    total_bytes: ?int,
+    exclusive_bytes: ?int
+)
+
+type OrphanReport (
+    staging_subvolume: bool,
+    stale_wal: bool,
+    orphan_boot_entries: []string,
+    unreferenced_ukis: []string,
+    tmp_files: int
+)
+
+type GenerationListResult (
+    generations: []GenerationInfo,
+    total_exclusive_bytes: int,
+    cache_bytes: int,
+    cache_files: int,
+    orphans: OrphanReport
+)
+
+type GenerationDiffResult (
+    from: string,
+    to: string,
+    from_profile: ?string,
+    to_profile: ?string,
+    from_branch: ?string,
+    to_branch: ?string,
+    from_tree: ?string,
+    to_tree: ?string,
+    added: []PackageChange,
+    updated: []PackageChange,
+    removed: []PackageChange
+)
+
+type RollbackResult (
+    generation: string,
+    previous_default: string,
+    reboot_required: bool
+)
+
+type PinResult (
+    generation: string,
+    pinned: bool
+)
+
+type PruneResult (
+    removed_generations: []string,
+    freed_bytes: int,
+    dry_run: bool,
+    generations_freed_bytes: int,
+    boot_freed_bytes: int,
+    cache_freed_bytes: int,
+    removed_boot_entries: []string,
+    removed_ukis: []string,
+    removed_cache_files: int
+)
+
 method Hello(client_name: string, client_version: string, protocol_version: int) -> (info: HelloInfo)
 method Status() -> (status: StatusResult)
 method AddPackages(packages: []string) -> (apps: []string)
 method RemovePackages(packages: []string) -> (apps: []string)
 method Sync(dry_run: ?bool, add_packages: ?[]string, remove_packages: ?[]string) -> (event: ?ProgressEvent, result: ?SyncResult)
-method Prune(keep: ?int, recover_only: ?bool) -> (removed_generations: []string, freed_bytes: int)
+method Prune(keep: ?int, recover_only: ?bool, dry_run: ?bool, older_than_secs: ?int, clean_cache: ?bool) -> (removed_generations: []string, freed_bytes: int, dry_run: bool, generations_freed_bytes: int, boot_freed_bytes: int, cache_freed_bytes: int, removed_boot_entries: []string, removed_ukis: []string, removed_cache_files: int)
+method ListGenerations() -> (result: GenerationListResult)
+method DiffGenerations(from: string, to: ?string) -> (diff: GenerationDiffResult)
+method PinGeneration(generation: string, pinned: bool) -> (result: PinResult)
+method RemoveGenerations(generations: []string, dry_run: ?bool) -> (result: PruneResult)
+method RollbackGeneration(generation: ?string) -> (result: RollbackResult)
 method ImportLocalPackage(filename: string) -> (imported: LocalImportResult)
 
 error IncompatibleProtocol (message: string)

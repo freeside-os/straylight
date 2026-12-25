@@ -28,9 +28,10 @@ build:
         --group=0 \
         --numeric-owner \
         --mtime='@0' \
-        -cf - -C "{{root_dir}}" straylight | gzip -n > "{{packages_dir}}/straylight/straylight-1.0.0.tar.gz"
+        -cf - -C "{{root_dir}}" straylight | gzip -n > "{{packages_dir}}/straylight/straylight-1.1.0.tar.gz"
+    find "{{packages_dir}}/straylight" -maxdepth 1 -type f -name 'straylight-*.tar.gz' ! -name 'straylight-1.1.0.tar.gz' -delete
     @echo "=== [straylight] Updating packages/straylight/package.manifest ==="
-    @checksum="$(sha256sum "{{packages_dir}}/straylight/straylight-1.0.0.tar.gz" | awk '{print $1}')" && \
+    @checksum="$(sha256sum "{{packages_dir}}/straylight/straylight-1.1.0.tar.gz" | awk '{print $1}')" && \
         echo "New checksum: $checksum" && \
         sed -i -E "s/value = \"[a-f0-9]{64}\"/value = \"$checksum\"/g" "{{packages_dir}}/straylight/package.manifest"
     @echo "=== Build Completed! Binaries ready at build/straylight and build/straylightd ==="

@@ -264,6 +264,11 @@ fn handle_client(mut stream: UnixStream, creds: PeerCredentials) {
                         "remove".to_string(),
                         "sync".to_string(),
                         "prune".to_string(),
+                        "gen-list".to_string(),
+                        "gen-diff".to_string(),
+                        "gen-pin".to_string(),
+                        "gen-remove".to_string(),
+                        "gen-rollback".to_string(),
                         "import-local".to_string(),
                     ],
                 };
@@ -481,9 +486,136 @@ fn handle_client(mut stream: UnixStream, creds: PeerCredentials) {
                     .get("recover_only")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let dry_run = req
+                    .parameters
+                    .get("dry_run")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let older_than_secs = req
+                    .parameters
+                    .get("older_than_secs")
+                    .and_then(|v| v.as_u64());
+                let clean_cache = req
+                    .parameters
+                    .get("clean_cache")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let _mut_guard = if !dry_run {
+                    let mut details = HashMap::new();
+                    details.insert("keep", keep.to_string());
+                    details.insert("recover_only", recover_only.to_string());
+                    details.insert("clean_cache", clean_cache.to_string());
+                    if let Err(e) = authorize(
+                        &creds,
+                        "org.freeside.straylight.prune",
+                        details,
+                        Some(&stream),
+                    ) {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &error_reply(e.varlink_error_code(), e.message()),
+                        );
+                        continue;
+                    }
+                    let Ok(guard) = MUTATION_MUTEX.try_lock() else {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &error_reply(
+                                "org.freeside.straylight.SyncInProgress",
+                                "another straylight transaction is already running",
+                            ),
+                        );
+                        continue;
+                    };
+                    Some(guard)
+                } else {
+                    None
+                };
+                let mut engine =
+                    SyncEngine::new(SyncPaths::system_defaults(), LiveBtrfsBackend::new());
+                match engine.prune_with_options(
+                    keep,
+                    recover_only,
+                    dry_run,
+                    older_than_secs,
+                    clean_cache,
+                ) {
+                    Ok(prune_res) => {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &ok_reply(serde_json::to_value(prune_res).unwrap_or_default(), false),
+                        );
+                    }
+                    Err(e) => {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &error_reply(e.varlink_error_code(), e.message()),
+                        );
+                    }
+                }
+            }
+            "org.freeside.straylight.ListGenerations" => {
+                let engine = SyncEngine::new(SyncPaths::system_defaults(), LiveBtrfsBackend::new());
+                match engine.list_generations() {
+                    Ok(res) => {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &ok_reply(serde_json::json!({ "result": res }), false),
+                        );
+                    }
+                    Err(e) => {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &error_reply(e.varlink_error_code(), e.message()),
+                        );
+                    }
+                }
+            }
+            "org.freeside.straylight.DiffGenerations" => {
+                let from = req
+                    .parameters
+                    .get("from")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let to = req.parameters.get("to").and_then(|v| v.as_str());
+                let engine = SyncEngine::new(SyncPaths::system_defaults(), LiveBtrfsBackend::new());
+                match engine.diff_generations(from, to) {
+                    Ok(diff) => {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &ok_reply(serde_json::json!({ "diff": diff }), false),
+                        );
+                    }
+                    Err(e) => {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &error_reply(e.varlink_error_code(), e.message()),
+                        );
+                    }
+                }
+            }
+            "org.freeside.straylight.PinGeneration" => {
+                let generation = req
+                    .parameters
+                    .get("generation")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let pinned = req
+                    .parameters
+                    .get("pinned")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
                 let mut details = HashMap::new();
-                details.insert("keep", keep.to_string());
-                details.insert("recover_only", recover_only.to_string());
+                details.insert("generation", generation.to_string());
+                details.insert("pinned", pinned.to_string());
                 if let Err(e) = authorize(
                     &creds,
                     "org.freeside.straylight.prune",
@@ -508,14 +640,123 @@ fn handle_client(mut stream: UnixStream, creds: PeerCredentials) {
                     );
                     continue;
                 };
-                let mut engine =
-                    SyncEngine::new(SyncPaths::system_defaults(), LiveBtrfsBackend::new());
-                match engine.prune(keep, recover_only) {
-                    Ok(prune_res) => {
+                let engine = SyncEngine::new(SyncPaths::system_defaults(), LiveBtrfsBackend::new());
+                match engine.set_generation_pinned(generation, pinned) {
+                    Ok(res) => {
                         send_reply(
                             &mut stream,
                             oneway,
-                            &ok_reply(serde_json::to_value(prune_res).unwrap_or_default(), false),
+                            &ok_reply(serde_json::json!({ "result": res }), false),
+                        );
+                    }
+                    Err(e) => {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &error_reply(e.varlink_error_code(), e.message()),
+                        );
+                    }
+                }
+            }
+            "org.freeside.straylight.RemoveGenerations" => {
+                let generations: Vec<String> = req
+                    .parameters
+                    .get("generations")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let dry_run = req
+                    .parameters
+                    .get("dry_run")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let _mut_guard = if !dry_run {
+                    let mut details = HashMap::new();
+                    details.insert("generations", generations.join(","));
+                    if let Err(e) = authorize(
+                        &creds,
+                        "org.freeside.straylight.prune",
+                        details,
+                        Some(&stream),
+                    ) {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &error_reply(e.varlink_error_code(), e.message()),
+                        );
+                        continue;
+                    }
+                    let Ok(guard) = MUTATION_MUTEX.try_lock() else {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &error_reply(
+                                "org.freeside.straylight.SyncInProgress",
+                                "another straylight transaction is already running",
+                            ),
+                        );
+                        continue;
+                    };
+                    Some(guard)
+                } else {
+                    None
+                };
+                let mut engine =
+                    SyncEngine::new(SyncPaths::system_defaults(), LiveBtrfsBackend::new());
+                match engine.remove_generations(&generations, dry_run) {
+                    Ok(res) => {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &ok_reply(serde_json::json!({ "result": res }), false),
+                        );
+                    }
+                    Err(e) => {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &error_reply(e.varlink_error_code(), e.message()),
+                        );
+                    }
+                }
+            }
+            "org.freeside.straylight.RollbackGeneration" => {
+                let generation = req.parameters.get("generation").and_then(|v| v.as_str());
+                let mut details = HashMap::new();
+                if let Some(g) = generation {
+                    details.insert("generation", g.to_string());
+                }
+                if let Err(e) = authorize(
+                    &creds,
+                    "org.freeside.straylight.sync",
+                    details,
+                    Some(&stream),
+                ) {
+                    send_reply(
+                        &mut stream,
+                        oneway,
+                        &error_reply(e.varlink_error_code(), e.message()),
+                    );
+                    continue;
+                }
+                let Ok(_mut_guard) = MUTATION_MUTEX.try_lock() else {
+                    send_reply(
+                        &mut stream,
+                        oneway,
+                        &error_reply(
+                            "org.freeside.straylight.SyncInProgress",
+                            "another straylight transaction is already running",
+                        ),
+                    );
+                    continue;
+                };
+                let mut engine =
+                    SyncEngine::new(SyncPaths::system_defaults(), LiveBtrfsBackend::new());
+                match engine.rollback_generation(generation) {
+                    Ok(res) => {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &ok_reply(serde_json::json!({ "result": res }), false),
                         );
                     }
                     Err(e) => {

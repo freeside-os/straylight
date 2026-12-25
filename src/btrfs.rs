@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -65,6 +66,81 @@ pub fn next_generation_name(existing_subvols: &[String], tree_hash: &str) -> Str
         .unwrap_or(0);
     let short_hash: String = tree_hash.chars().take(8).collect();
     format!("@rootfs_{}_{}", max_gen + 1, short_hash)
+}
+
+pub fn is_top_level_generation(subvol_name: &str) -> bool {
+    !subvol_name.contains('/') && parse_generation_number(subvol_name).is_some()
+}
+
+pub fn nested_child_subvolumes(all_subvols: &[String], parent: &str) -> Vec<String> {
+    let prefix = format!("{}/", parent);
+    let mut children: Vec<String> = all_subvols
+        .iter()
+        .filter(|s| s.starts_with(&prefix))
+        .cloned()
+        .collect();
+    children.sort_by(|a, b| {
+        b.matches('/')
+            .count()
+            .cmp(&a.matches('/').count())
+            .then_with(|| b.cmp(a))
+    });
+    children
+}
+
+pub fn parse_subvolume_list_with_ids(output: &str) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let mut parts = line.split_whitespace();
+        let Some("ID") = parts.next() else {
+            continue;
+        };
+        let Some(id) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        if let Some(idx) = line.rfind(" path ") {
+            let p = line[idx + 6..].trim().trim_start_matches('/');
+            if !p.is_empty() {
+                out.push((id, p.to_string()));
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_qgroup_show_raw(output: &str) -> HashMap<u64, (u64, u64)> {
+    let mut map = HashMap::new();
+    for line in output.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let Some(id_str) = parts[0].strip_prefix("0/") else {
+            continue;
+        };
+        let (Ok(id), Ok(rfer), Ok(excl)) = (
+            id_str.parse::<u64>(),
+            parts[1].parse::<u64>(),
+            parts[2].parse::<u64>(),
+        ) else {
+            continue;
+        };
+        map.insert(id, (rfer, excl));
+    }
+    map
+}
+
+pub fn parse_btrfs_du_raw(output: &str) -> Option<(u64, u64)> {
+    for line in output.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        if let (Ok(total), Ok(excl)) = (parts[0].parse::<u64>(), parts[1].parse::<u64>()) {
+            return Some((total, excl));
+        }
+    }
+    None
 }
 
 fn run_cmd(program: &str, args: &[&str]) -> Result<String, String> {
@@ -136,16 +212,55 @@ impl BtrfsPoolGuard {
     }
 
     pub fn list_subvolumes(&self) -> Result<Vec<String>, String> {
+        Ok(self
+            .list_subvolumes_with_ids()?
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect())
+    }
+
+    pub fn list_subvolumes_with_ids(&self) -> Result<Vec<(u64, String)>, String> {
         let mp_str = self.mount_path.to_string_lossy().to_string();
         let out = run_cmd("btrfs", &["subvolume", "list", &mp_str])?;
-        let mut names = Vec::new();
-        for line in out.lines() {
-            if let Some(idx) = line.rfind(" path ") {
-                let p = line[idx + 6..].trim().trim_start_matches('/');
-                names.push(p.to_string());
+        Ok(parse_subvolume_list_with_ids(&out))
+    }
+
+    pub fn subvolume_sizes(&self, subvols: &[(u64, String)]) -> HashMap<String, (u64, u64)> {
+        let mut sizes = HashMap::new();
+        let mp_str = self.mount_path.to_string_lossy().to_string();
+        if let Ok(qout) = run_cmd("btrfs", &["qgroup", "show", "--raw", &mp_str]) {
+            let qmap = parse_qgroup_show_raw(&qout);
+            if !qmap.is_empty() {
+                for (id, name) in subvols {
+                    if let Some(&pair) = qmap.get(id) {
+                        sizes.insert(name.clone(), pair);
+                    }
+                }
+                if !sizes.is_empty() {
+                    return sizes;
+                }
             }
         }
-        Ok(names)
+        for (_, name) in subvols {
+            let path = self.mount_path.join(name);
+            let p_str = path.to_string_lossy().to_string();
+            if let Ok(du_out) = run_cmd("btrfs", &["filesystem", "du", "-s", "--raw", &p_str])
+                && let Some(pair) = parse_btrfs_du_raw(&du_out)
+            {
+                sizes.insert(name.clone(), pair);
+            }
+        }
+        sizes
+    }
+
+    pub fn set_default_subvolume(&self, name: &str) -> Result<(), String> {
+        let target = self.mount_path.join(name);
+        if !target.exists() {
+            return Err(format!("Subvolume '{}' does not exist", name));
+        }
+        let target_str = target.to_string_lossy().to_string();
+        run_cmd("btrfs", &["subvolume", "set-default", &target_str])?;
+        Ok(())
     }
 
     pub fn default_subvolume(&self) -> Result<String, String> {
@@ -170,6 +285,13 @@ impl BtrfsPoolGuard {
         }
         let target_str = target.to_string_lossy().to_string();
         let _ = run_cmd("btrfs", &["property", "set", &target_str, "ro", "false"]);
+        let all_subvols = self.list_subvolumes()?;
+        for child in nested_child_subvolumes(&all_subvols, name) {
+            let child_path = self.mount_path.join(&child);
+            let child_str = child_path.to_string_lossy().to_string();
+            let _ = run_cmd("btrfs", &["property", "set", &child_str, "ro", "false"]);
+            run_cmd("btrfs", &["subvolume", "delete", &child_str])?;
+        }
         run_cmd("btrfs", &["subvolume", "delete", &target_str])?;
         Ok(true)
     }
@@ -264,6 +386,69 @@ mod tests {
         assert_eq!(
             next_generation_name(&existing, "0123456789abcdef"),
             "@rootfs_3_01234567"
+        );
+    }
+
+    #[test]
+    fn test_parse_subvolume_list_qgroup_and_du() {
+        let list_out = "ID 256 gen 12 top level 5 path @rootfs_gen0\n\
+                        ID 260 gen 44 top level 5 path @rootfs_1_deadbeef\n\
+                        ID 261 gen 45 top level 5 path @var\n";
+        let subvols = parse_subvolume_list_with_ids(list_out);
+        assert_eq!(
+            subvols,
+            vec![
+                (256, "@rootfs_gen0".to_string()),
+                (260, "@rootfs_1_deadbeef".to_string()),
+                (261, "@var".to_string()),
+            ]
+        );
+
+        let qgroup_out = "Qgroupid    Referenced    Exclusive\n\
+                          --------    ----------    ---------\n\
+                          0/256       1048576000    125829120\n\
+                          0/260       1073741824    83886080\n";
+        let qmap = parse_qgroup_show_raw(qgroup_out);
+        assert_eq!(qmap.get(&256), Some(&(1_048_576_000, 125_829_120)));
+        assert_eq!(qmap.get(&260), Some(&(1_073_741_824, 83_886_080)));
+        assert!(!qmap.contains_key(&261));
+
+        let du_out = "     Total   Exclusive  Set shared  Filename\n\
+                      1048576000   125829120   922746880  /run/straylight/pool/@rootfs_gen0\n";
+        assert_eq!(
+            parse_btrfs_du_raw(du_out),
+            Some((1_048_576_000, 125_829_120))
+        );
+        assert_eq!(parse_btrfs_du_raw("header only\n"), None);
+    }
+
+    #[test]
+    fn test_is_top_level_generation() {
+        assert!(is_top_level_generation("@rootfs_gen0"));
+        assert!(is_top_level_generation("@rootfs_1_deadbeef"));
+        assert!(!is_top_level_generation("@rootfs_gen0/srv"));
+        assert!(!is_top_level_generation("@rootfs_gen0/var/lib/machines"));
+        assert!(!is_top_level_generation("@rootfs.next"));
+        assert!(!is_top_level_generation("@var"));
+    }
+
+    #[test]
+    fn test_nested_child_subvolumes() {
+        let all = vec![
+            "@rootfs_gen0".to_string(),
+            "@rootfs_gen0/a".to_string(),
+            "@rootfs_gen0/a/b".to_string(),
+            "@rootfs_gen0/c".to_string(),
+            "@rootfs_gen0_other/x".to_string(),
+            "@var".to_string(),
+        ];
+        assert_eq!(
+            nested_child_subvolumes(&all, "@rootfs_gen0"),
+            vec![
+                "@rootfs_gen0/a/b".to_string(),
+                "@rootfs_gen0/c".to_string(),
+                "@rootfs_gen0/a".to_string(),
+            ]
         );
     }
 }

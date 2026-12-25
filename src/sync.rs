@@ -1,6 +1,6 @@
 use crate::btrfs::{
-    BtrfsPoolGuard, POOL_MOUNT_PATH, STAGING_SUBVOL_NAME, next_generation_name,
-    parse_generation_number, parse_root_mountinfo,
+    BtrfsPoolGuard, POOL_MOUNT_PATH, STAGING_SUBVOL_NAME, is_top_level_generation,
+    next_generation_name, parse_generation_number, parse_root_mountinfo,
 };
 use crate::error::StraylightError;
 use crate::install::{
@@ -9,12 +9,16 @@ use crate::install::{
 };
 use crate::repo::{RepoClient, RepoSecurityPolicy, validate_branch_name};
 use crate::schema::{
-    DesiredConfig, InstalledPackage, InstalledState, RepoPackage, ReposConfig, SyncStateWal,
-    load_toml, load_toml_or_default, write_toml_atomic,
+    DesiredConfig, InstalledPackage, InstalledState, PinnedGenerations, RepoCheckState,
+    RepoPackage, ReposConfig, SyncStateWal, load_toml, load_toml_or_default, write_toml_atomic,
 };
 use crate::triggers::run_matching_triggers;
-use crate::varlink::{ProgressEvent, PruneResult, StatusResult, SyncResult};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use crate::varlink::{
+    GenerationDiffResult, GenerationInfo, GenerationListResult, OrphanReport, PackageChange,
+    PendingChanges, PinResult, ProgressEvent, PruneResult, RepoStatusInfo, RollbackResult,
+    StatusResult, SyncResult,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -28,6 +32,8 @@ pub struct SyncPaths {
     pub state_toml: PathBuf,
     pub cache_dir: PathBuf,
     pub sync_state_wal: PathBuf,
+    pub repo_state_toml: PathBuf,
+    pub pinned_gens_toml: PathBuf,
     pub boot_uki_dir: PathBuf,
     pub boot_entries_dir: PathBuf,
     pub lock_file: PathBuf,
@@ -41,11 +47,28 @@ impl SyncPaths {
             state_toml: PathBuf::from("/usr/lib/freeside/state.toml"),
             cache_dir: PathBuf::from("/var/cache/straylight/packages"),
             sync_state_wal: PathBuf::from("/var/lib/freeside/sync-state.toml"),
+            repo_state_toml: PathBuf::from("/var/lib/freeside/repo-state.toml"),
+            pinned_gens_toml: PathBuf::from("/var/lib/freeside/pinned-generations.toml"),
             boot_uki_dir: PathBuf::from("/boot/EFI/freeside"),
             boot_entries_dir: PathBuf::from("/boot/loader/entries"),
             lock_file: PathBuf::from("/run/straylight/sync.lock"),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct PoolGenerationMeta {
+    pub name: String,
+    pub state: Option<InstalledState>,
+    pub created_at: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub exclusive_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PoolInspection {
+    pub generations: Vec<PoolGenerationMeta>,
+    pub has_staging: bool,
 }
 
 pub trait SystemBackend {
@@ -57,6 +80,26 @@ pub trait SystemBackend {
         Ok(None)
     }
     fn list_generations(&self) -> Result<Vec<String>, String>;
+    fn inspect_pool(&self) -> Result<PoolInspection, String> {
+        let mut generations = Vec::new();
+        for name in self.list_generations()? {
+            let state = self.read_generation_state(&name).ok().flatten();
+            generations.push(PoolGenerationMeta {
+                name,
+                state,
+                created_at: None,
+                total_bytes: None,
+                exclusive_bytes: None,
+            });
+        }
+        Ok(PoolInspection {
+            generations,
+            has_staging: false,
+        })
+    }
+    fn set_default_generation(&mut self, _name: &str) -> Result<(), String> {
+        Err("set_default_generation is not supported by this backend".to_string())
+    }
     fn stage_next_generation(&mut self, active_subvol: &str) -> Result<PathBuf, String>;
     fn commit_generation(&mut self, next_name: &str) -> Result<(), String>;
     fn cleanup_staging(&mut self) -> Result<Vec<String>, String>;
@@ -130,8 +173,58 @@ impl SystemBackend for LiveBtrfsBackend {
         let subs = guard.list_subvolumes()?;
         Ok(subs
             .into_iter()
-            .filter(|s| s.starts_with("@rootfs_"))
+            .filter(|s| is_top_level_generation(s))
             .collect())
+    }
+
+    fn inspect_pool(&self) -> Result<PoolInspection, String> {
+        let (device, _) = Self::mount_info()?;
+        let guard = BtrfsPoolGuard::mount(&device, &self.pool_mount_path)?;
+        let all_subvols = guard.list_subvolumes_with_ids()?;
+        let has_staging = all_subvols
+            .iter()
+            .any(|(_, name)| name == STAGING_SUBVOL_NAME);
+        let gen_subvols: Vec<(u64, String)> = all_subvols
+            .into_iter()
+            .filter(|(_, name)| is_top_level_generation(name))
+            .collect();
+        let sizes = guard.subvolume_sizes(&gen_subvols);
+        let mut generations = Vec::with_capacity(gen_subvols.len());
+        for (_, name) in gen_subvols {
+            let subvol_path = guard.path().join(&name);
+            let state_path = subvol_path.join("usr/lib/freeside/state.toml");
+            let state = if state_path.exists() {
+                load_toml(&state_path).ok()
+            } else {
+                None
+            };
+            let created_at = fs::metadata(&subvol_path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
+            let (total_bytes, exclusive_bytes) = match sizes.get(&name) {
+                Some(&(t, e)) => (Some(t), Some(e)),
+                None => (None, None),
+            };
+            generations.push(PoolGenerationMeta {
+                name,
+                state,
+                created_at,
+                total_bytes,
+                exclusive_bytes,
+            });
+        }
+        Ok(PoolInspection {
+            generations,
+            has_staging,
+        })
+    }
+
+    fn set_default_generation(&mut self, name: &str) -> Result<(), String> {
+        let (device, _) = Self::mount_info()?;
+        let guard = BtrfsPoolGuard::mount(&device, &self.pool_mount_path)?;
+        guard.set_default_subvolume(name)
     }
 
     fn stage_next_generation(&mut self, active_subvol: &str) -> Result<PathBuf, String> {
@@ -313,7 +406,186 @@ fn find_uki_in_rootfs(rootfs: &Path) -> Option<PathBuf> {
     candidates.into_iter().next()
 }
 
-fn gc_unreferenced_ukis(boot_uki_dir: &Path, boot_entries_dir: &Path) -> u64 {
+fn count_tmp_files_in_dir(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".straylight_tmp"))
+        .count() as u64
+}
+
+fn parse_boot_entry_fields(content: &str) -> (Option<String>, Option<String>) {
+    let mut subvol = None;
+    let mut uki = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("efi") {
+            let val = rest.trim();
+            if let Some(fname) = val.strip_prefix("/EFI/freeside/") {
+                uki = Some(fname.trim().to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("options") {
+            for tok in rest.split_whitespace() {
+                if let Some(val) = tok.strip_prefix("rootflags=") {
+                    for opt in val.split(',') {
+                        if let Some(sv) = opt.strip_prefix("subvol=") {
+                            let clean = sv.trim().trim_start_matches('/');
+                            if !clean.is_empty() {
+                                subvol = Some(clean.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (subvol, uki)
+}
+
+/// Map `subvol_name -> (entry_filename, uki_filename)` for freeside loader entries.
+fn scan_boot_entries(boot_entries_dir: &Path) -> BTreeMap<String, (String, Option<String>)> {
+    let mut map = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(boot_entries_dir) else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("conf") {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Ok(content) = fs::read_to_string(&p) {
+            let (subvol, uki) = parse_boot_entry_fields(&content);
+            if let Some(sv) = subvol {
+                map.insert(sv, (fname.to_string(), uki));
+            }
+        }
+    }
+    map
+}
+
+fn find_unreferenced_ukis(
+    boot_uki_dir: &Path,
+    referenced_ukis: &HashSet<String>,
+) -> Vec<(String, u64)> {
+    let mut unref = Vec::new();
+    let Ok(ukis) = fs::read_dir(boot_uki_dir) else {
+        return unref;
+    };
+    for entry in ukis.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with("uki-") && name.ends_with(".efi") && !referenced_ukis.contains(name) {
+            let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            unref.push((name.to_string(), sz));
+        }
+    }
+    unref.sort();
+    unref
+}
+
+pub fn parse_duration_secs(raw: &str) -> Result<u64, StraylightError> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(StraylightError::InvalidInput(
+            "Duration cannot be empty (expected e.g. 14d, 4w, 24h)".to_string(),
+        ));
+    }
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (num_str, unit) = s.split_at(split);
+    let value = num_str.parse::<u64>().map_err(|_| {
+        StraylightError::InvalidInput(format!(
+            "Invalid duration '{}': expected number with s/m/h/d/w suffix",
+            s
+        ))
+    })?;
+    if value == 0 {
+        return Err(StraylightError::InvalidInput(format!(
+            "Duration '{}' must be greater than zero",
+            s
+        )));
+    }
+    let multiplier = match unit {
+        "" | "d" => 86_400u64,
+        "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        "w" => 7 * 86_400,
+        other => {
+            return Err(StraylightError::InvalidInput(format!(
+                "Invalid duration unit '{}' in '{}' (expected s, m, h, d, or w)",
+                other, s
+            )));
+        }
+    };
+    value.checked_mul(multiplier).ok_or_else(|| {
+        StraylightError::InvalidInput(format!("Duration '{}' overflows u64 seconds", s))
+    })
+}
+
+pub fn resolve_generation_selector(
+    gens: &[String],
+    selector: &str,
+) -> Result<String, StraylightError> {
+    let sel = selector.trim();
+    if sel.is_empty() {
+        return Err(StraylightError::InvalidInput(
+            "Generation selector cannot be empty".to_string(),
+        ));
+    }
+    if gens.iter().any(|g| g == sel) {
+        return Ok(sel.to_string());
+    }
+    let num_candidate = sel
+        .parse::<u64>()
+        .ok()
+        .or_else(|| sel.strip_prefix("gen").and_then(|s| s.parse::<u64>().ok()));
+    if let Some(num) = num_candidate {
+        let matches: Vec<&String> = gens
+            .iter()
+            .filter(|g| parse_generation_number(g) == Some(num))
+            .collect();
+        if matches.len() == 1 {
+            return Ok(matches[0].clone());
+        }
+        if matches.len() > 1 {
+            return Err(StraylightError::InvalidInput(format!(
+                "Ambiguous generation number '{}': matches {:?}",
+                sel, matches
+            )));
+        }
+    }
+    let hash_matches: Vec<&String> = gens
+        .iter()
+        .filter(|g| {
+            g.strip_prefix("@rootfs_")
+                .and_then(|rest| rest.split_once('_'))
+                .is_some_and(|(_, hash)| hash.starts_with(sel))
+        })
+        .collect();
+    match hash_matches.len() {
+        1 => Ok(hash_matches[0].clone()),
+        0 => Err(StraylightError::InvalidInput(format!(
+            "Generation '{}' not found",
+            sel
+        ))),
+        _ => Err(StraylightError::InvalidInput(format!(
+            "Ambiguous generation selector '{}': matches {:?}",
+            sel, hash_matches
+        ))),
+    }
+}
+
+fn gc_unreferenced_ukis_detailed(
+    boot_uki_dir: &Path,
+    boot_entries_dir: &Path,
+) -> (Vec<String>, u64) {
     let mut referenced: HashSet<String> = HashSet::new();
     if let Ok(entries) = fs::read_dir(boot_entries_dir) {
         for entry in entries.flatten() {
@@ -322,35 +594,27 @@ fn gc_unreferenced_ukis(boot_uki_dir: &Path, boot_entries_dir: &Path) -> u64 {
                 continue;
             }
             if let Ok(content) = fs::read_to_string(&p) {
-                for line in content.lines() {
-                    let trimmed = line.trim();
-                    if let Some(rest) = trimmed.strip_prefix("efi") {
-                        let val = rest.trim();
-                        if let Some(fname) = val.strip_prefix("/EFI/freeside/") {
-                            referenced.insert(fname.trim().to_string());
-                        }
-                    }
+                let (_, uki) = parse_boot_entry_fields(&content);
+                if let Some(fname) = uki {
+                    referenced.insert(fname);
                 }
             }
         }
     }
 
+    let mut removed = Vec::new();
     let mut freed = 0u64;
-    if let Ok(ukis) = fs::read_dir(boot_uki_dir) {
-        for entry in ukis.flatten() {
-            let p = entry.path();
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if name.starts_with("uki-") && name.ends_with(".efi") && !referenced.contains(name) {
-                if let Ok(meta) = entry.metadata() {
-                    freed += meta.len();
-                }
-                let _ = fs::remove_file(&p);
-            }
+    for (name, sz) in find_unreferenced_ukis(boot_uki_dir, &referenced) {
+        if fs::remove_file(boot_uki_dir.join(&name)).is_ok() {
+            freed += sz;
+            removed.push(name);
         }
     }
-    freed
+    (removed, freed)
+}
+
+fn gc_unreferenced_ukis(boot_uki_dir: &Path, boot_entries_dir: &Path) -> u64 {
+    gc_unreferenced_ukis_detailed(boot_uki_dir, boot_entries_dir).1
 }
 
 fn stage_uki_atomic(src_uki: &Path, dest_uki: &Path) -> Result<(), StraylightError> {
@@ -443,6 +707,36 @@ fn check_disk_space(path: &Path, min_bytes: u64) -> Result<(), StraylightError> 
     Ok(())
 }
 
+fn is_tarball_cached(cache_dir: &Path, repo_pkg: &RepoPackage) -> bool {
+    let Some(tarball_rel) = repo_pkg.tarball.as_deref() else {
+        return false;
+    };
+    let Some(filename) = Path::new(tarball_rel).file_name() else {
+        return false;
+    };
+    let dest = cache_dir.join(filename);
+    if !dest.exists() {
+        return false;
+    }
+    if let Some(exp_sz) = repo_pkg.size
+        && fs::metadata(&dest).ok().is_none_or(|m| m.len() != exp_sz)
+    {
+        return false;
+    }
+    compute_sha256_of_file(&dest)
+        .ok()
+        .is_some_and(|sha| sha == repo_pkg.sha256)
+}
+
+fn non_empty_opt(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
 pub struct SyncEngine<B: SystemBackend> {
     pub paths: SyncPaths,
     pub backend: B,
@@ -451,6 +745,39 @@ pub struct SyncEngine<B: SystemBackend> {
 impl<B: SystemBackend> SyncEngine<B> {
     pub fn new(paths: SyncPaths, backend: B) -> Self {
         Self { paths, backend }
+    }
+
+    fn record_repo_check_success(
+        &self,
+        repo_url: &str,
+        branch: &str,
+        remote_tree: Option<&str>,
+        remote_updated_at: Option<&str>,
+    ) {
+        let mut st: RepoCheckState =
+            load_toml_or_default(&self.paths.repo_state_toml).unwrap_or_default();
+        st.last_checked_at = Some(utc_timestamp_now());
+        st.last_repo_url = Some(repo_url.to_string());
+        st.last_branch = Some(branch.to_string());
+        if let Some(tree) = remote_tree {
+            st.last_remote_tree = Some(tree.to_string());
+        }
+        if let Some(updated) = remote_updated_at {
+            st.last_remote_updated_at = Some(updated.to_string());
+        }
+        st.last_error = None;
+        st.last_error_at = None;
+        let _ = write_toml_atomic(&self.paths.repo_state_toml, &st);
+    }
+
+    fn record_repo_check_error(&self, repo_url: &str, branch: &str, err: &StraylightError) {
+        let mut st: RepoCheckState =
+            load_toml_or_default(&self.paths.repo_state_toml).unwrap_or_default();
+        st.last_repo_url = Some(repo_url.to_string());
+        st.last_branch = Some(branch.to_string());
+        st.last_error = Some(err.message().to_string());
+        st.last_error_at = Some(utc_timestamp_now());
+        let _ = write_toml_atomic(&self.paths.repo_state_toml, &st);
     }
 
     fn resolve_repo(
@@ -547,8 +874,18 @@ impl<B: SystemBackend> SyncEngine<B> {
             .unwrap_or_else(|_| active_subvolume.clone());
         let booted_state: InstalledState = load_toml_or_default(&self.paths.state_toml)
             .map_err(StraylightError::TransactionFailed)?;
+        let repo_state: RepoCheckState =
+            load_toml_or_default(&self.paths.repo_state_toml).unwrap_or_default();
+        let repos_cfg: Option<ReposConfig> = load_toml(&self.paths.repos_toml).ok();
 
         let reboot_required = default_subvol != active_subvolume;
+        let mut pending_branch = None;
+        let mut pending_synced_at = None;
+        let mut pending_package_count = None;
+        let mut pending_gen_added = Vec::new();
+        let mut pending_gen_updated = Vec::new();
+        let mut pending_gen_removed = Vec::new();
+
         let (pending_subvolume, pending_tree, pending_profile, installed) = if reboot_required {
             let staged_state = self
                 .backend
@@ -557,6 +894,25 @@ impl<B: SystemBackend> SyncEngine<B> {
                 .flatten();
             let p_tree = staged_state.as_ref().map(|s| s.tree.clone());
             let p_profile = staged_state.as_ref().map(|s| s.profile.clone());
+            if let Some(staged) = &staged_state {
+                pending_branch = non_empty_opt(&staged.branch);
+                pending_synced_at = non_empty_opt(&staged.synced_at);
+                pending_package_count = Some(staged.packages.len() as u64);
+                for (pkg, staged_pkg) in &staged.packages {
+                    match booted_state.packages.get(pkg) {
+                        None => pending_gen_added.push(pkg.clone()),
+                        Some(booted_pkg) if booted_pkg.sha256 != staged_pkg.sha256 => {
+                            pending_gen_updated.push(pkg.clone());
+                        }
+                        Some(_) => {}
+                    }
+                }
+                for pkg in booted_state.packages.keys() {
+                    if !staged.packages.contains_key(pkg) {
+                        pending_gen_removed.push(pkg.clone());
+                    }
+                }
+            }
             let effective = staged_state.unwrap_or_else(|| booted_state.clone());
             (Some(default_subvol), p_tree, p_profile, effective)
         } else {
@@ -573,25 +929,45 @@ impl<B: SystemBackend> SyncEngine<B> {
             .system
             .branch
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
+            .and_then(non_empty_opt)
             .or_else(|| {
-                load_toml::<ReposConfig>(&self.paths.repos_toml)
-                    .ok()
+                repos_cfg
+                    .as_ref()
                     .and_then(|r| r.default_repo().map(|d| d.branch.clone()))
             })
             .unwrap_or_else(|| "main".to_string());
 
+        let configured_repo_url = desired
+            .system
+            .repo
+            .as_deref()
+            .and_then(non_empty_opt)
+            .or_else(|| {
+                repos_cfg
+                    .as_ref()
+                    .and_then(|r| r.default_repo())
+                    .and_then(|d| d.bin_url.as_deref())
+                    .and_then(non_empty_opt)
+            });
+
+        let mut pending_changes = PendingChanges::default();
         let mut drift_detected = installed.profile != desired.system.profile;
+        if installed.profile != desired.system.profile {
+            pending_changes.profile_from = non_empty_opt(&installed.profile);
+            pending_changes.profile_to = Some(desired.system.profile.clone());
+        }
         if !installed.tree.is_empty() && pinned_tree.is_none() && installed.branch != desired_branch
         {
             drift_detected = true;
+            pending_changes.branch_from = non_empty_opt(&installed.branch);
+            pending_changes.branch_to = Some(desired_branch.clone());
         }
         if let Some(pin) = &pinned_tree
             && &installed.tree != pin
         {
             drift_detected = true;
+            pending_changes.tree_from = non_empty_opt(&installed.tree);
+            pending_changes.tree_to = Some(pin.clone());
         }
         let mut desired_apps_sorted = desired.packages.apps.clone();
         desired_apps_sorted.sort();
@@ -603,10 +979,22 @@ impl<B: SystemBackend> SyncEngine<B> {
         if !installed.tree.is_empty() && desired_apps_sorted != installed_apps_sorted {
             drift_detected = true;
         }
-        for app in &desired.packages.apps {
-            if !installed.packages.contains_key(app) {
+        let desired_apps_set: BTreeSet<&str> =
+            desired_apps_sorted.iter().map(String::as_str).collect();
+        for app in &desired_apps_sorted {
+            if !desired.packages.local.contains_key(app) && !installed.packages.contains_key(app) {
+                pending_changes.add_packages.push(app.clone());
                 drift_detected = true;
-                break;
+            }
+        }
+        if !installed.tree.is_empty() {
+            for app in &installed_apps_sorted {
+                if !desired_apps_set.contains(app.as_str())
+                    && !desired.packages.local.contains_key(app)
+                    && installed.packages.contains_key(app)
+                {
+                    pending_changes.remove_packages.push(app.clone());
+                }
             }
         }
         let desired_local_map: BTreeMap<String, String> = desired
@@ -620,13 +1008,47 @@ impl<B: SystemBackend> SyncEngine<B> {
         }
         for (pkg, entry) in &desired.packages.local {
             match installed.packages.get(pkg) {
-                Some(inst) if inst.sha256 == entry.sha256 => {}
-                _ => {
+                None => {
                     drift_detected = true;
-                    break;
+                    pending_changes.local_add.push(pkg.clone());
+                }
+                Some(inst) if inst.sha256 != entry.sha256 => {
+                    drift_detected = true;
+                    pending_changes.local_update.push(pkg.clone());
+                }
+                Some(_) => {}
+            }
+        }
+        if !installed.tree.is_empty() {
+            for pkg in installed.local_overrides.keys() {
+                if !desired.packages.local.contains_key(pkg) && installed.packages.contains_key(pkg)
+                {
+                    pending_changes.local_remove.push(pkg.clone());
                 }
             }
         }
+
+        let update_available = pinned_tree.is_none()
+            && !installed.tree.is_empty()
+            && repo_state.last_branch.as_deref() == Some(desired_branch.as_str())
+            && repo_state
+                .last_remote_tree
+                .as_deref()
+                .is_some_and(|rt| !rt.is_empty() && rt != installed.tree);
+
+        let repo = Some(RepoStatusInfo {
+            repo_url: configured_repo_url.or(repo_state.last_repo_url),
+            branch: desired_branch,
+            last_checked_at: repo_state.last_checked_at,
+            last_remote_tree: repo_state.last_remote_tree,
+            last_remote_updated_at: repo_state.last_remote_updated_at,
+            last_error: repo_state.last_error,
+            last_error_at: repo_state.last_error_at,
+        });
+
+        let active_branch = booted_state.branch;
+        let active_synced_at = non_empty_opt(&booted_state.synced_at);
+        let active_package_count = booted_state.packages.len() as u64;
 
         Ok(StatusResult {
             active_subvolume,
@@ -640,6 +1062,18 @@ impl<B: SystemBackend> SyncEngine<B> {
             pending_tree,
             pending_profile,
             reboot_required,
+            active_branch,
+            active_synced_at,
+            active_package_count,
+            pending_branch,
+            pending_synced_at,
+            pending_package_count,
+            pending_gen_added,
+            pending_gen_updated,
+            pending_gen_removed,
+            repo,
+            pending_changes,
+            update_available,
         })
     }
 
@@ -747,26 +1181,314 @@ impl<B: SystemBackend> SyncEngine<B> {
         Ok((cleaned, freed))
     }
 
-    pub fn prune(
-        &mut self,
-        keep: usize,
-        recover_only: bool,
-    ) -> Result<PruneResult, StraylightError> {
-        let _lock = SyncLock::acquire(&self.paths.lock_file)?;
-        let (mut removed_generations, mut freed_bytes) = self.recover_interrupted()?;
+    fn load_pinned_set(&self) -> BTreeSet<String> {
+        let pinned: PinnedGenerations =
+            load_toml_or_default(&self.paths.pinned_gens_toml).unwrap_or_default();
+        pinned.generations.into_iter().collect()
+    }
 
-        if recover_only {
-            return Ok(PruneResult {
-                removed_generations,
-                freed_bytes,
+    fn cache_tarballs(&self) -> Vec<(PathBuf, u64)> {
+        let mut items = Vec::new();
+        let Ok(entries) = fs::read_dir(&self.paths.cache_dir) else {
+            return items;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if (name.ends_with(".tar.gz") || name.ends_with(".tgz"))
+                && let Ok(meta) = entry.metadata()
+                && meta.is_file()
+            {
+                items.push((p, meta.len()));
+            }
+        }
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        items
+    }
+
+    fn cache_stats(&self) -> (u64, u64) {
+        let items = self.cache_tarballs();
+        let bytes: u64 = items.iter().map(|(_, s)| *s).sum();
+        (bytes, items.len() as u64)
+    }
+
+    fn list_prunable_cache_tarballs(&self) -> Vec<(PathBuf, u64)> {
+        let desired: DesiredConfig =
+            load_toml_or_default(&self.paths.packages_toml).unwrap_or_default();
+        let mut protected: HashSet<PathBuf> = HashSet::new();
+        for entry in desired.packages.local.values() {
+            let p = Path::new(&entry.path);
+            if let Ok(canon) = p.canonicalize() {
+                protected.insert(canon);
+            } else {
+                protected.insert(p.to_path_buf());
+            }
+        }
+        self.cache_tarballs()
+            .into_iter()
+            .filter(|(p, _)| {
+                let key = p.canonicalize().unwrap_or_else(|_| p.clone());
+                !protected.contains(&key)
+            })
+            .collect()
+    }
+
+    fn detect_orphans(&self, gen_set: &HashSet<String>, has_staging: bool) -> OrphanReport {
+        let entries = scan_boot_entries(&self.paths.boot_entries_dir);
+        let mut orphan_boot_entries = Vec::new();
+        let mut valid_ukis = HashSet::new();
+        for (sv, (fname, uki)) in &entries {
+            if gen_set.contains(sv) {
+                if let Some(u) = uki {
+                    valid_ukis.insert(u.clone());
+                }
+            } else {
+                orphan_boot_entries.push(fname.clone());
+            }
+        }
+        orphan_boot_entries.sort();
+        let unreferenced_ukis = find_unreferenced_ukis(&self.paths.boot_uki_dir, &valid_ukis)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        let tmp_files = count_tmp_files_in_dir(&self.paths.cache_dir)
+            + count_tmp_files_in_dir(&self.paths.boot_uki_dir)
+            + count_tmp_files_in_dir(&self.paths.boot_entries_dir);
+
+        OrphanReport {
+            staging_subvolume: has_staging,
+            stale_wal: self.paths.sync_state_wal.exists(),
+            orphan_boot_entries,
+            unreferenced_ukis,
+            tmp_files,
+        }
+    }
+
+    pub fn list_generations(&self) -> Result<GenerationListResult, StraylightError> {
+        let active = self
+            .backend
+            .active_subvolume()
+            .unwrap_or_else(|_| "unknown".to_string());
+        let default_subvol = self
+            .backend
+            .default_subvolume()
+            .unwrap_or_else(|_| active.clone());
+        let pool = self
+            .backend
+            .inspect_pool()
+            .map_err(StraylightError::TransactionFailed)?;
+        let pinned = self.load_pinned_set();
+        let boot_entries = scan_boot_entries(&self.paths.boot_entries_dir);
+        let gen_set: HashSet<String> = pool.generations.iter().map(|g| g.name.clone()).collect();
+        let orphans = self.detect_orphans(&gen_set, pool.has_staging);
+        let (cache_bytes, cache_files) = self.cache_stats();
+
+        let mut generations = Vec::with_capacity(pool.generations.len());
+        let mut total_exclusive_bytes: u64 = 0;
+
+        for meta in pool.generations {
+            let number = parse_generation_number(&meta.name).unwrap_or(0);
+            let is_running = meta.name == active;
+            let is_default = meta.name == default_subvol;
+            let is_pinned = pinned.contains(&meta.name);
+            let state = meta.state.or_else(|| {
+                if is_running {
+                    load_toml_or_default(&self.paths.state_toml).ok()
+                } else {
+                    None
+                }
+            });
+            let (profile, branch, tree, package_count, created_at) = match state {
+                Some(s) => {
+                    let created = non_empty_opt(&s.synced_at)
+                        .filter(|v| v != "0")
+                        .or_else(|| meta.created_at.map(|t| t.to_string()));
+                    (
+                        non_empty_opt(&s.profile),
+                        non_empty_opt(&s.branch),
+                        non_empty_opt(&s.tree),
+                        s.packages.len() as u64,
+                        created,
+                    )
+                }
+                None => (None, None, None, 0, meta.created_at.map(|t| t.to_string())),
+            };
+            let (has_boot_entry, kernel) = match boot_entries.get(&meta.name) {
+                Some((_, uki)) => {
+                    let kver = uki.as_deref().map(|u| {
+                        u.strip_prefix("uki-")
+                            .and_then(|s| s.strip_suffix(".efi"))
+                            .unwrap_or(u)
+                            .to_string()
+                    });
+                    (true, kver)
+                }
+                None => (false, None),
+            };
+            if let Some(excl) = meta.exclusive_bytes {
+                total_exclusive_bytes = total_exclusive_bytes.saturating_add(excl);
+            }
+            generations.push(GenerationInfo {
+                name: meta.name,
+                number,
+                is_running,
+                is_default,
+                is_pinned,
+                created_at,
+                profile,
+                branch,
+                tree,
+                package_count,
+                kernel,
+                has_boot_entry,
+                total_bytes: meta.total_bytes,
+                exclusive_bytes: meta.exclusive_bytes,
             });
         }
 
+        generations.sort_by(|a, b| b.number.cmp(&a.number).then_with(|| b.name.cmp(&a.name)));
+        Ok(GenerationListResult {
+            generations,
+            total_exclusive_bytes,
+            cache_bytes,
+            cache_files,
+            orphans,
+        })
+    }
+
+    fn load_state_for_generation(
+        &self,
+        gen_name: &str,
+        active: &str,
+    ) -> Result<InstalledState, StraylightError> {
+        if let Ok(Some(st)) = self.backend.read_generation_state(gen_name) {
+            return Ok(st);
+        }
+        if gen_name == active {
+            return load_toml_or_default(&self.paths.state_toml)
+                .map_err(StraylightError::TransactionFailed);
+        }
+        Err(StraylightError::InvalidInput(format!(
+            "No state.toml found for generation '{}'",
+            gen_name
+        )))
+    }
+
+    pub fn diff_generations(
+        &self,
+        from_sel: &str,
+        to_sel: Option<&str>,
+    ) -> Result<GenerationDiffResult, StraylightError> {
+        let active = self
+            .backend
+            .active_subvolume()
+            .unwrap_or_else(|_| "unknown".to_string());
+        let gens = self
+            .backend
+            .list_generations()
+            .map_err(StraylightError::TransactionFailed)?;
+        let from_name = resolve_generation_selector(&gens, from_sel)?;
+        let to_name = match to_sel {
+            Some(sel) => resolve_generation_selector(&gens, sel)?,
+            None => active.clone(),
+        };
+        let from_state = self.load_state_for_generation(&from_name, &active)?;
+        let to_state = self.load_state_for_generation(&to_name, &active)?;
+
+        let mut added = Vec::new();
+        let mut updated = Vec::new();
+        let mut removed = Vec::new();
+        for (pkg, to_pkg) in &to_state.packages {
+            match from_state.packages.get(pkg) {
+                None => added.push(PackageChange {
+                    name: pkg.clone(),
+                    old_version: None,
+                    new_version: Some(to_pkg.version.clone()),
+                    size: None,
+                    source: "gen".to_string(),
+                    cached: false,
+                }),
+                Some(from_pkg) if from_pkg.sha256 != to_pkg.sha256 => {
+                    updated.push(PackageChange {
+                        name: pkg.clone(),
+                        old_version: Some(from_pkg.version.clone()),
+                        new_version: Some(to_pkg.version.clone()),
+                        size: None,
+                        source: "gen".to_string(),
+                        cached: false,
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+        for (pkg, from_pkg) in &from_state.packages {
+            if !to_state.packages.contains_key(pkg) {
+                removed.push(PackageChange {
+                    name: pkg.clone(),
+                    old_version: Some(from_pkg.version.clone()),
+                    new_version: None,
+                    size: None,
+                    source: "gen".to_string(),
+                    cached: false,
+                });
+            }
+        }
+
+        Ok(GenerationDiffResult {
+            from: from_name,
+            to: to_name,
+            from_profile: non_empty_opt(&from_state.profile),
+            to_profile: non_empty_opt(&to_state.profile),
+            from_branch: non_empty_opt(&from_state.branch),
+            to_branch: non_empty_opt(&to_state.branch),
+            from_tree: non_empty_opt(&from_state.tree),
+            to_tree: non_empty_opt(&to_state.tree),
+            added,
+            updated,
+            removed,
+        })
+    }
+
+    pub fn set_generation_pinned(
+        &self,
+        selector: &str,
+        pinned: bool,
+    ) -> Result<PinResult, StraylightError> {
+        let _lock = SyncLock::acquire(&self.paths.lock_file)?;
+        let gens = self
+            .backend
+            .list_generations()
+            .map_err(StraylightError::TransactionFailed)?;
+        let name = resolve_generation_selector(&gens, selector)?;
+        let mut set = self.load_pinned_set();
+        if pinned {
+            set.insert(name.clone());
+        } else {
+            set.remove(&name);
+        }
+        write_toml_atomic(
+            &self.paths.pinned_gens_toml,
+            &PinnedGenerations {
+                generations: set.into_iter().collect(),
+            },
+        )
+        .map_err(StraylightError::TransactionFailed)?;
+        Ok(PinResult {
+            generation: name,
+            pinned,
+        })
+    }
+
+    pub fn rollback_generation(
+        &mut self,
+        selector: Option<&str>,
+    ) -> Result<RollbackResult, StraylightError> {
+        let _lock = SyncLock::acquire(&self.paths.lock_file)?;
         let active = self
             .backend
             .active_subvolume()
             .map_err(StraylightError::TransactionFailed)?;
-        let default_subvol = self
+        let previous_default = self
             .backend
             .default_subvolume()
             .unwrap_or_else(|_| active.clone());
@@ -775,35 +1497,387 @@ impl<B: SystemBackend> SyncEngine<B> {
             .list_generations()
             .map_err(StraylightError::TransactionFailed)?;
         gens.sort_by_key(|g| parse_generation_number(g).unwrap_or(0));
-        gens.reverse(); // newest first
+        gens.reverse();
 
-        let mut kept = 0usize;
-        for g in gens {
-            if g == active || g == default_subvol {
-                continue;
+        let target = match selector {
+            Some(sel) => resolve_generation_selector(&gens, sel)?,
+            None => {
+                let def_num = parse_generation_number(&previous_default).unwrap_or(0);
+                gens.iter()
+                    .find(|g| {
+                        **g != previous_default && parse_generation_number(g).unwrap_or(0) < def_num
+                    })
+                    .or_else(|| gens.iter().find(|g| **g != previous_default))
+                    .cloned()
+                    .ok_or_else(|| {
+                        StraylightError::InvalidInput(
+                            "No other generation available to roll back to".to_string(),
+                        )
+                    })?
             }
-            if kept < keep {
-                kept += 1;
-                continue;
+        };
+
+        self.backend
+            .set_default_generation(&target)
+            .map_err(StraylightError::TransactionFailed)?;
+
+        Ok(RollbackResult {
+            reboot_required: target != active,
+            generation: target,
+            previous_default,
+        })
+    }
+
+    pub fn remove_generations(
+        &mut self,
+        selectors: &[String],
+        dry_run: bool,
+    ) -> Result<PruneResult, StraylightError> {
+        let _lock = if !dry_run {
+            Some(SyncLock::acquire(&self.paths.lock_file)?)
+        } else {
+            None
+        };
+        let active = self
+            .backend
+            .active_subvolume()
+            .map_err(StraylightError::TransactionFailed)?;
+        let default_subvol = self
+            .backend
+            .default_subvolume()
+            .unwrap_or_else(|_| active.clone());
+        let pool = self
+            .backend
+            .inspect_pool()
+            .map_err(StraylightError::TransactionFailed)?;
+        let pinned = self.load_pinned_set();
+        let all_names: Vec<String> = pool.generations.iter().map(|g| g.name.clone()).collect();
+        let excl_map: HashMap<String, u64> = pool
+            .generations
+            .iter()
+            .filter_map(|g| g.exclusive_bytes.map(|b| (g.name.clone(), b)))
+            .collect();
+
+        let mut targets = BTreeSet::new();
+        for sel in selectors {
+            let name = resolve_generation_selector(&all_names, sel)?;
+            if name == active {
+                return Err(StraylightError::InvalidInput(format!(
+                    "Cannot remove currently running generation '{}'",
+                    name
+                )));
             }
-            self.backend
-                .delete_generation(&g)
-                .map_err(StraylightError::TransactionFailed)?;
-            let entry_path = self.paths.boot_entries_dir.join(entry_filename_for_gen(&g));
-            if entry_path.exists()
-                && let Ok(m) = fs::metadata(&entry_path)
-            {
-                freed_bytes += m.len();
-                let _ = fs::remove_file(&entry_path);
+            if name == default_subvol {
+                return Err(StraylightError::InvalidInput(format!(
+                    "Cannot remove default/pending boot generation '{}'",
+                    name
+                )));
             }
-            removed_generations.push(g);
+            if pinned.contains(&name) {
+                return Err(StraylightError::InvalidInput(format!(
+                    "Generation '{}' is pinned; run 'straylight gen unpin {}' first",
+                    name, name
+                )));
+            }
+            targets.insert(name);
         }
 
-        freed_bytes += gc_unreferenced_ukis(&self.paths.boot_uki_dir, &self.paths.boot_entries_dir);
-        freed_bytes += clean_tmp_files_in_dir(&self.paths.cache_dir);
+        let boot_entries = scan_boot_entries(&self.paths.boot_entries_dir);
+        let mut removed_generations: Vec<String> = targets.iter().cloned().collect();
+        removed_generations.sort_by_key(|g| parse_generation_number(g).unwrap_or(0));
+        let generations_freed_bytes: u64 = removed_generations
+            .iter()
+            .filter_map(|g| excl_map.get(g).copied())
+            .sum();
+
+        let mut removed_boot_entries = Vec::new();
+        let mut boot_freed_bytes = 0u64;
+        let mut remaining_ukis = HashSet::new();
+        for (sv, (_fname, uki)) in &boot_entries {
+            if !targets.contains(sv)
+                && let Some(u) = uki
+            {
+                remaining_ukis.insert(u.clone());
+            }
+        }
+        let unref_ukis = find_unreferenced_ukis(&self.paths.boot_uki_dir, &remaining_ukis);
+
+        for g in &removed_generations {
+            let entry_fname = boot_entries
+                .get(g)
+                .map(|(f, _)| f.clone())
+                .unwrap_or_else(|| entry_filename_for_gen(g));
+            let entry_path = self.paths.boot_entries_dir.join(&entry_fname);
+            if entry_path.exists() {
+                let sz = fs::metadata(&entry_path).map(|m| m.len()).unwrap_or(0);
+                boot_freed_bytes += sz;
+                removed_boot_entries.push(entry_fname);
+                if !dry_run {
+                    let _ = fs::remove_file(&entry_path);
+                }
+            }
+            if !dry_run {
+                self.backend
+                    .delete_generation(g)
+                    .map_err(StraylightError::TransactionFailed)?;
+            }
+        }
+
+        let mut removed_ukis = Vec::new();
+        if dry_run {
+            for (name, sz) in unref_ukis {
+                boot_freed_bytes += sz;
+                removed_ukis.push(name);
+            }
+        } else {
+            let (ukis, uki_bytes) = gc_unreferenced_ukis_detailed(
+                &self.paths.boot_uki_dir,
+                &self.paths.boot_entries_dir,
+            );
+            removed_ukis = ukis;
+            boot_freed_bytes += uki_bytes;
+        }
+
+        let freed_bytes = generations_freed_bytes.saturating_add(boot_freed_bytes);
         Ok(PruneResult {
             removed_generations,
             freed_bytes,
+            dry_run,
+            generations_freed_bytes,
+            boot_freed_bytes,
+            cache_freed_bytes: 0,
+            removed_boot_entries,
+            removed_ukis,
+            removed_cache_files: 0,
+        })
+    }
+
+    pub fn prune(
+        &mut self,
+        keep: usize,
+        recover_only: bool,
+    ) -> Result<PruneResult, StraylightError> {
+        self.prune_with_options(keep, recover_only, false, None, false)
+    }
+
+    pub fn prune_with_options(
+        &mut self,
+        keep: usize,
+        recover_only: bool,
+        dry_run: bool,
+        older_than_secs: Option<u64>,
+        clean_cache: bool,
+    ) -> Result<PruneResult, StraylightError> {
+        let _lock = if !dry_run {
+            Some(SyncLock::acquire(&self.paths.lock_file)?)
+        } else {
+            None
+        };
+
+        let mut removed_generations = Vec::new();
+        let mut removed_boot_entries = Vec::new();
+        let mut removed_ukis = Vec::new();
+        let mut generations_freed_bytes = 0u64;
+        let mut boot_freed_bytes = 0u64;
+        let mut cache_freed_bytes = 0u64;
+        let mut removed_cache_files = 0u64;
+
+        let active = self
+            .backend
+            .active_subvolume()
+            .unwrap_or_else(|_| "unknown".to_string());
+        let default_subvol = self
+            .backend
+            .default_subvolume()
+            .unwrap_or_else(|_| active.clone());
+        let pool = self
+            .backend
+            .inspect_pool()
+            .map_err(StraylightError::TransactionFailed)?;
+        let pinned = self.load_pinned_set();
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        if dry_run {
+            let gen_set: HashSet<String> =
+                pool.generations.iter().map(|g| g.name.clone()).collect();
+            let orphans = self.detect_orphans(&gen_set, pool.has_staging);
+            if orphans.staging_subvolume {
+                removed_generations.push(STAGING_SUBVOL_NAME.to_string());
+            }
+            for fname in &orphans.orphan_boot_entries {
+                let p = self.paths.boot_entries_dir.join(fname);
+                boot_freed_bytes += fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                removed_boot_entries.push(fname.clone());
+            }
+            let mut to_remove = HashSet::new();
+            if !recover_only {
+                let mut metas = pool.generations.clone();
+                metas.sort_by_key(|m| parse_generation_number(&m.name).unwrap_or(0));
+                metas.reverse();
+                let mut kept = 0usize;
+                for m in metas {
+                    if m.name == active || m.name == default_subvol || pinned.contains(&m.name) {
+                        continue;
+                    }
+                    if kept < keep {
+                        kept += 1;
+                        continue;
+                    }
+                    if let Some(min_age) = older_than_secs {
+                        let gen_ts = m
+                            .state
+                            .as_ref()
+                            .and_then(|s| s.synced_at.parse::<u64>().ok())
+                            .filter(|&t| t > 0)
+                            .or(m.created_at);
+                        if let Some(ts) = gen_ts
+                            && now_secs.saturating_sub(ts) < min_age
+                        {
+                            continue;
+                        }
+                    }
+                    if let Some(excl) = m.exclusive_bytes {
+                        generations_freed_bytes = generations_freed_bytes.saturating_add(excl);
+                    }
+                    to_remove.insert(m.name.clone());
+                    removed_generations.push(m.name);
+                }
+            }
+            let boot_entries = scan_boot_entries(&self.paths.boot_entries_dir);
+            let mut remaining_ukis = HashSet::new();
+            for (sv, (fname, uki)) in &boot_entries {
+                if to_remove.contains(sv) {
+                    let p = self.paths.boot_entries_dir.join(fname);
+                    boot_freed_bytes += fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                    removed_boot_entries.push(fname.clone());
+                } else if gen_set.contains(sv)
+                    && let Some(u) = uki
+                {
+                    remaining_ukis.insert(u.clone());
+                }
+            }
+            for (name, sz) in find_unreferenced_ukis(&self.paths.boot_uki_dir, &remaining_ukis) {
+                boot_freed_bytes += sz;
+                removed_ukis.push(name);
+            }
+            if clean_cache {
+                for (_, sz) in self.list_prunable_cache_tarballs() {
+                    cache_freed_bytes += sz;
+                    removed_cache_files += 1;
+                }
+            }
+            let freed_bytes = generations_freed_bytes + boot_freed_bytes + cache_freed_bytes;
+            return Ok(PruneResult {
+                removed_generations,
+                freed_bytes,
+                dry_run: true,
+                generations_freed_bytes,
+                boot_freed_bytes,
+                cache_freed_bytes,
+                removed_boot_entries,
+                removed_ukis,
+                removed_cache_files,
+            });
+        }
+
+        let (rec_cleaned, rec_freed) = self.recover_interrupted()?;
+        removed_generations.extend(rec_cleaned);
+        boot_freed_bytes += rec_freed;
+
+        if !recover_only {
+            let mut metas = pool.generations;
+            metas.sort_by_key(|m| parse_generation_number(&m.name).unwrap_or(0));
+            metas.reverse(); // newest first
+
+            let mut kept = 0usize;
+            for m in metas {
+                if m.name == active || m.name == default_subvol || pinned.contains(&m.name) {
+                    continue;
+                }
+                if kept < keep {
+                    kept += 1;
+                    continue;
+                }
+                if let Some(min_age) = older_than_secs {
+                    let gen_ts = m
+                        .state
+                        .as_ref()
+                        .and_then(|s| s.synced_at.parse::<u64>().ok())
+                        .filter(|&t| t > 0)
+                        .or(m.created_at);
+                    if let Some(ts) = gen_ts
+                        && now_secs.saturating_sub(ts) < min_age
+                    {
+                        continue;
+                    }
+                }
+                self.backend
+                    .delete_generation(&m.name)
+                    .map_err(StraylightError::TransactionFailed)?;
+                if let Some(excl) = m.exclusive_bytes {
+                    generations_freed_bytes = generations_freed_bytes.saturating_add(excl);
+                }
+                let entry_fname = entry_filename_for_gen(&m.name);
+                let entry_path = self.paths.boot_entries_dir.join(&entry_fname);
+                if entry_path.exists()
+                    && let Ok(em) = fs::metadata(&entry_path)
+                {
+                    boot_freed_bytes += em.len();
+                    let _ = fs::remove_file(&entry_path);
+                    removed_boot_entries.push(entry_fname);
+                }
+                removed_generations.push(m.name);
+            }
+        }
+
+        // Clean orphan boot entries pointing to deleted subvolumes
+        let live_gens: HashSet<String> = self
+            .backend
+            .list_generations()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        for (sv, (fname, _)) in scan_boot_entries(&self.paths.boot_entries_dir) {
+            if !live_gens.contains(&sv) {
+                let p = self.paths.boot_entries_dir.join(&fname);
+                if let Ok(m) = fs::metadata(&p) {
+                    boot_freed_bytes += m.len();
+                }
+                if fs::remove_file(&p).is_ok() {
+                    removed_boot_entries.push(fname);
+                }
+            }
+        }
+
+        let (gc_ukis, uki_bytes) =
+            gc_unreferenced_ukis_detailed(&self.paths.boot_uki_dir, &self.paths.boot_entries_dir);
+        removed_ukis.extend(gc_ukis);
+        boot_freed_bytes += uki_bytes;
+        cache_freed_bytes += clean_tmp_files_in_dir(&self.paths.cache_dir);
+
+        if clean_cache {
+            for (path, sz) in self.list_prunable_cache_tarballs() {
+                if fs::remove_file(&path).is_ok() {
+                    cache_freed_bytes += sz;
+                    removed_cache_files += 1;
+                }
+            }
+        }
+
+        let freed_bytes = generations_freed_bytes + boot_freed_bytes + cache_freed_bytes;
+        Ok(PruneResult {
+            removed_generations,
+            freed_bytes,
+            dry_run: false,
+            generations_freed_bytes,
+            boot_freed_bytes,
+            cache_freed_bytes,
+            removed_boot_entries,
+            removed_ukis,
+            removed_cache_files,
         })
     }
 
@@ -897,6 +1971,10 @@ impl<B: SystemBackend> SyncEngine<B> {
         let (repo_url, target_branch, repo_policy) = self.resolve_repo(&desired)?;
         let client = RepoClient::new(&repo_url, repo_policy)?;
 
+        let previous_tree = non_empty_opt(&installed.tree);
+        let previous_profile = non_empty_opt(&installed.profile);
+        let previous_branch = non_empty_opt(&installed.branch);
+
         let pinned_tree = desired
             .system
             .tree
@@ -907,7 +1985,25 @@ impl<B: SystemBackend> SyncEngine<B> {
             validate_tree_hash(&pin)?;
             (pin, None, true)
         } else {
-            let head = client.fetch_head(&target_branch)?;
+            let head = match client.fetch_head(&target_branch) {
+                Ok(h) => {
+                    if !dry_run {
+                        self.record_repo_check_success(
+                            &repo_url,
+                            &target_branch,
+                            Some(&h.latest_tree),
+                            non_empty_opt(&h.updated_at).as_deref(),
+                        );
+                    }
+                    h
+                }
+                Err(e) => {
+                    if !dry_run {
+                        self.record_repo_check_error(&repo_url, &target_branch, &e);
+                    }
+                    return Err(e);
+                }
+            };
             validate_tree_hash(&head.latest_tree)?;
             let tsha = if head.tree_sha256.is_empty() {
                 None
@@ -937,7 +2033,20 @@ impl<B: SystemBackend> SyncEngine<B> {
             })
         {
             let tree_manifest =
-                client.fetch_tree(&target_tree_hash, expected_tree_sha256.as_deref())?;
+                match client.fetch_tree(&target_tree_hash, expected_tree_sha256.as_deref()) {
+                    Ok(m) => {
+                        if !dry_run && is_pinned {
+                            self.record_repo_check_success(&repo_url, &target_branch, None, None);
+                        }
+                        m
+                    }
+                    Err(e) => {
+                        if !dry_run {
+                            self.record_repo_check_error(&repo_url, &target_branch, &e);
+                        }
+                        return Err(e);
+                    }
+                };
             let profile_def = tree_manifest
                 .profiles
                 .get(&desired.system.profile)
@@ -965,12 +2074,36 @@ impl<B: SystemBackend> SyncEngine<B> {
                     updated: vec![],
                     uki_updated: false,
                     reboot_required: false,
+                    branch: Some(target_branch),
+                    profile: Some(desired.system.profile),
+                    previous_tree,
+                    previous_profile,
+                    previous_branch,
+                    installed_details: vec![],
+                    updated_details: vec![],
+                    removed_details: vec![],
+                    download_bytes: 0,
+                    download_packages: 0,
+                    cached_packages: 0,
                 });
             }
         }
 
         let tree_manifest =
-            client.fetch_tree(&target_tree_hash, expected_tree_sha256.as_deref())?;
+            match client.fetch_tree(&target_tree_hash, expected_tree_sha256.as_deref()) {
+                Ok(m) => {
+                    if !dry_run && is_pinned {
+                        self.record_repo_check_success(&repo_url, &target_branch, None, None);
+                    }
+                    m
+                }
+                Err(e) => {
+                    if !dry_run {
+                        self.record_repo_check_error(&repo_url, &target_branch, &e);
+                    }
+                    return Err(e);
+                }
+            };
         let profile_def = tree_manifest
             .profiles
             .get(&desired.system.profile)
@@ -1091,12 +2224,82 @@ impl<B: SystemBackend> SyncEngine<B> {
 
         let mut installed_names: Vec<String> = to_install.iter().map(|(n, _)| n.clone()).collect();
         let mut updated_names: Vec<String> = to_update.iter().map(|(n, _)| n.clone()).collect();
-        for (name, _, is_new) in &local_to_apply {
+        let mut installed_details: Vec<PackageChange> = Vec::new();
+        let mut updated_details: Vec<PackageChange> = Vec::new();
+        let mut removed_details: Vec<PackageChange> = Vec::new();
+        let mut download_bytes: u64 = 0;
+        let mut download_packages: u64 = 0;
+        let mut cached_packages: u64 = 0;
+
+        for (name, repo_pkg) in &to_install {
+            let cached = is_tarball_cached(&self.paths.cache_dir, repo_pkg);
+            if cached {
+                cached_packages += 1;
+            } else {
+                download_packages += 1;
+                download_bytes = download_bytes.saturating_add(repo_pkg.size.unwrap_or(0));
+            }
+            installed_details.push(PackageChange {
+                name: name.clone(),
+                old_version: None,
+                new_version: Some(repo_pkg.version.clone()),
+                size: repo_pkg.size,
+                source: "repo".to_string(),
+                cached,
+            });
+        }
+        for (name, repo_pkg) in &to_update {
+            let cached = is_tarball_cached(&self.paths.cache_dir, repo_pkg);
+            if cached {
+                cached_packages += 1;
+            } else {
+                download_packages += 1;
+                download_bytes = download_bytes.saturating_add(repo_pkg.size.unwrap_or(0));
+            }
+            updated_details.push(PackageChange {
+                name: name.clone(),
+                old_version: installed.packages.get(name).map(|p| p.version.clone()),
+                new_version: Some(repo_pkg.version.clone()),
+                size: repo_pkg.size,
+                source: "repo".to_string(),
+                cached,
+            });
+        }
+        for (name, local_path, is_new) in &local_to_apply {
+            let entry = &desired.packages.local[name];
+            let size = fs::metadata(local_path).ok().map(|m| m.len());
+            cached_packages += 1;
             if *is_new {
                 installed_names.push(name.clone());
+                installed_details.push(PackageChange {
+                    name: name.clone(),
+                    old_version: None,
+                    new_version: Some(entry.version.clone()),
+                    size,
+                    source: "local".to_string(),
+                    cached: true,
+                });
             } else {
                 updated_names.push(name.clone());
+                updated_details.push(PackageChange {
+                    name: name.clone(),
+                    old_version: installed.packages.get(name).map(|p| p.version.clone()),
+                    new_version: Some(entry.version.clone()),
+                    size,
+                    source: "local".to_string(),
+                    cached: true,
+                });
             }
+        }
+        for name in &to_remove {
+            removed_details.push(PackageChange {
+                name: name.clone(),
+                old_version: installed.packages.get(name).map(|p| p.version.clone()),
+                new_version: None,
+                size: None,
+                source: "installed".to_string(),
+                cached: false,
+            });
         }
 
         if to_install.is_empty()
@@ -1113,6 +2316,17 @@ impl<B: SystemBackend> SyncEngine<B> {
                 updated: vec![],
                 uki_updated: false,
                 reboot_required: false,
+                branch: Some(target_branch),
+                profile: Some(desired.system.profile),
+                previous_tree,
+                previous_profile,
+                previous_branch,
+                installed_details: vec![],
+                updated_details: vec![],
+                removed_details: vec![],
+                download_bytes: 0,
+                download_packages: 0,
+                cached_packages: 0,
             });
         }
 
@@ -1126,6 +2340,17 @@ impl<B: SystemBackend> SyncEngine<B> {
                 updated: updated_names,
                 uki_updated: false,
                 reboot_required: true,
+                branch: Some(target_branch),
+                profile: Some(desired.system.profile),
+                previous_tree,
+                previous_profile,
+                previous_branch,
+                installed_details,
+                updated_details,
+                removed_details,
+                download_bytes,
+                download_packages,
+                cached_packages,
             });
         }
 
@@ -1266,7 +2491,7 @@ impl<B: SystemBackend> SyncEngine<B> {
             .map(|(k, v)| (k.clone(), v.sha256.clone()))
             .collect();
         let new_state = InstalledState {
-            branch: target_branch,
+            branch: target_branch.clone(),
             tree: target_tree_hash.clone(),
             profile: desired.system.profile.clone(),
             synced_at: utc_timestamp_now(),
@@ -1343,6 +2568,17 @@ impl<B: SystemBackend> SyncEngine<B> {
             updated: updated_names,
             uki_updated,
             reboot_required: true,
+            branch: Some(target_branch),
+            profile: Some(desired.system.profile),
+            previous_tree,
+            previous_profile,
+            previous_branch,
+            installed_details,
+            updated_details,
+            removed_details,
+            download_bytes,
+            download_packages,
+            cached_packages,
         })
     }
 }
@@ -1400,6 +2636,24 @@ mod tests {
         Ok(())
     }
 
+    fn dir_size_recursive(path: &Path) -> u64 {
+        let mut total = 0u64;
+        let Ok(entries) = fs::read_dir(path) else {
+            return 0;
+        };
+        for entry in entries.flatten() {
+            let Ok(ty) = entry.file_type() else {
+                continue;
+            };
+            if ty.is_dir() {
+                total += dir_size_recursive(&entry.path());
+            } else if let Ok(m) = entry.metadata() {
+                total += m.len();
+            }
+        }
+        total
+    }
+
     impl SystemBackend for MockBackend {
         fn active_subvolume(&self) -> Result<String, String> {
             Ok(self.active.clone())
@@ -1422,6 +2676,40 @@ mod tests {
 
         fn list_generations(&self) -> Result<Vec<String>, String> {
             Ok(self.generations.clone())
+        }
+
+        fn inspect_pool(&self) -> Result<PoolInspection, String> {
+            let has_staging = self.pool_dir.join(STAGING_SUBVOL_NAME).exists();
+            let mut generations = Vec::new();
+            for name in &self.generations {
+                let p = self.pool_dir.join(name);
+                let sz = dir_size_recursive(&p);
+                let created_at = fs::metadata(&p)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs());
+                let state = self.read_generation_state(name).ok().flatten();
+                generations.push(PoolGenerationMeta {
+                    name: name.clone(),
+                    state,
+                    created_at,
+                    total_bytes: Some(sz),
+                    exclusive_bytes: Some(sz),
+                });
+            }
+            Ok(PoolInspection {
+                generations,
+                has_staging,
+            })
+        }
+
+        fn set_default_generation(&mut self, name: &str) -> Result<(), String> {
+            if !self.generations.iter().any(|g| g == name) {
+                return Err(format!("Generation '{}' not found", name));
+            }
+            self.default_subvol = name.to_string();
+            Ok(())
         }
 
         fn stage_next_generation(&mut self, active_subvol: &str) -> Result<PathBuf, String> {
@@ -1592,6 +2880,8 @@ mod tests {
             state_toml: pool_dir.join("@rootfs_gen0/usr/lib/freeside/state.toml"),
             cache_dir: dir.join("var/cache/straylight/packages"),
             sync_state_wal: dir.join("var/lib/freeside/sync-state.toml"),
+            repo_state_toml: dir.join("var/lib/freeside/repo-state.toml"),
+            pinned_gens_toml: dir.join("var/lib/freeside/pinned-generations.toml"),
             boot_uki_dir: dir.join("boot/EFI/freeside"),
             boot_entries_dir: dir.join("boot/loader/entries"),
             lock_file: dir.join("run/straylight/sync.lock"),
@@ -1833,6 +3123,8 @@ mod tests {
             state_toml: dir.join("usr/lib/freeside/state.toml"),
             cache_dir: dir.join("var/cache/straylight/packages"),
             sync_state_wal: dir.join("var/lib/freeside/sync-state.toml"),
+            repo_state_toml: dir.join("var/lib/freeside/repo-state.toml"),
+            pinned_gens_toml: dir.join("var/lib/freeside/pinned-generations.toml"),
             boot_uki_dir: dir.join("boot/EFI/freeside"),
             boot_entries_dir: dir.join("boot/loader/entries"),
             lock_file: dir.join("run/straylight/sync.lock"),
@@ -1896,6 +3188,8 @@ mod tests {
             state_toml: dir.join("usr/lib/freeside/state.toml"),
             cache_dir: dir.join("var/cache/straylight/packages"),
             sync_state_wal: dir.join("var/lib/freeside/sync-state.toml"),
+            repo_state_toml: dir.join("var/lib/freeside/repo-state.toml"),
+            pinned_gens_toml: dir.join("var/lib/freeside/pinned-generations.toml"),
             boot_uki_dir: dir.join("boot/EFI/freeside"),
             boot_entries_dir: dir.join("boot/loader/entries"),
             lock_file: dir.join("run/straylight/sync.lock"),
@@ -1943,6 +3237,8 @@ mod tests {
             state_toml: dir.join("usr/lib/freeside/state.toml"),
             cache_dir: dir.join("var/cache/straylight/packages"),
             sync_state_wal: dir.join("var/lib/freeside/sync-state.toml"),
+            repo_state_toml: dir.join("var/lib/freeside/repo-state.toml"),
+            pinned_gens_toml: dir.join("var/lib/freeside/pinned-generations.toml"),
             boot_uki_dir: dir.join("boot/EFI/freeside"),
             boot_entries_dir: dir.join("boot/loader/entries"),
             lock_file: dir.join("run/straylight/sync.lock"),
@@ -2085,6 +3381,8 @@ mod tests {
             state_toml: pool_dir.join("@rootfs_gen0/usr/lib/freeside/state.toml"),
             cache_dir: dir.join("var/cache/straylight/packages"),
             sync_state_wal: dir.join("var/lib/freeside/sync-state.toml"),
+            repo_state_toml: dir.join("var/lib/freeside/repo-state.toml"),
+            pinned_gens_toml: dir.join("var/lib/freeside/pinned-generations.toml"),
             boot_uki_dir: dir.join("boot/EFI/freeside"),
             boot_entries_dir: dir.join("boot/loader/entries"),
             lock_file: dir.join("run/straylight/sync.lock"),
@@ -2264,6 +3562,8 @@ mod tests {
             state_toml: pool_dir.join("@rootfs_gen0/usr/lib/freeside/state.toml"),
             cache_dir: dir.join("var/cache/straylight/packages"),
             sync_state_wal: dir.join("var/lib/freeside/sync-state.toml"),
+            repo_state_toml: dir.join("var/lib/freeside/repo-state.toml"),
+            pinned_gens_toml: dir.join("var/lib/freeside/pinned-generations.toml"),
             boot_uki_dir: dir.join("boot/EFI/freeside"),
             boot_entries_dir: dir.join("boot/loader/entries"),
             lock_file: dir.join("run/straylight/sync.lock"),
@@ -2411,6 +3711,8 @@ mod tests {
             state_toml: pool_dir.join("@rootfs_gen0/usr/lib/freeside/state.toml"),
             cache_dir: dir.join("var/cache/straylight/packages"),
             sync_state_wal: dir.join("var/lib/freeside/sync-state.toml"),
+            repo_state_toml: dir.join("var/lib/freeside/repo-state.toml"),
+            pinned_gens_toml: dir.join("var/lib/freeside/pinned-generations.toml"),
             boot_uki_dir: dir.join("boot/EFI/freeside"),
             boot_entries_dir: dir.join("boot/loader/entries"),
             lock_file: dir.join("run/straylight/sync.lock"),
@@ -2490,6 +3792,8 @@ mod tests {
             state_toml: pool_dir.join("@rootfs_gen0/usr/lib/freeside/state.toml"),
             cache_dir: dir.join("var/cache/straylight/packages"),
             sync_state_wal: dir.join("var/lib/freeside/sync-state.toml"),
+            repo_state_toml: dir.join("var/lib/freeside/repo-state.toml"),
+            pinned_gens_toml: dir.join("var/lib/freeside/pinned-generations.toml"),
             boot_uki_dir: dir.join("boot/EFI/freeside"),
             boot_entries_dir: dir.join("boot/loader/entries"),
             lock_file: dir.join("run/straylight/sync.lock"),
@@ -2545,6 +3849,8 @@ mod tests {
             state_toml: pool_dir.join("@rootfs_gen0/usr/lib/freeside/state.toml"),
             cache_dir: dir.join("var/cache/straylight/packages"),
             sync_state_wal: dir.join("var/lib/straylight/sync-state.toml"),
+            repo_state_toml: dir.join("var/lib/freeside/repo-state.toml"),
+            pinned_gens_toml: dir.join("var/lib/freeside/pinned-generations.toml"),
             boot_uki_dir: dir.join("boot/EFI/freeside"),
             boot_entries_dir: dir.join("boot/loader/entries"),
             lock_file: dir.join("run/straylight/sync.lock"),
@@ -2600,5 +3906,551 @@ mod tests {
         assert_eq!(st.pending_tree.as_deref(), Some("abc123"));
         assert!(st.reboot_required);
         assert!(!st.drift_detected);
+    }
+
+    #[test]
+    fn test_status_reports_pending_changes_and_repo_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let pool_dir = dir.join("pool");
+        let backend = MockBackend::new(pool_dir.clone(), "@rootfs_gen0");
+        let paths = SyncPaths {
+            packages_toml: dir.join("etc/freeside/packages.toml"),
+            repos_toml: dir.join("etc/freeside/repos.toml"),
+            state_toml: pool_dir.join("@rootfs_gen0/usr/lib/freeside/state.toml"),
+            cache_dir: dir.join("var/cache/straylight/packages"),
+            sync_state_wal: dir.join("var/lib/freeside/sync-state.toml"),
+            repo_state_toml: dir.join("var/lib/freeside/repo-state.toml"),
+            pinned_gens_toml: dir.join("var/lib/freeside/pinned-generations.toml"),
+            boot_uki_dir: dir.join("boot/EFI/freeside"),
+            boot_entries_dir: dir.join("boot/loader/entries"),
+            lock_file: dir.join("run/straylight/sync.lock"),
+        };
+
+        let mut installed_pkgs = BTreeMap::new();
+        installed_pkgs.insert(
+            "bash".to_string(),
+            InstalledPackage {
+                version: "5.2".to_string(),
+                sha256: "aaa".to_string(),
+            },
+        );
+        installed_pkgs.insert(
+            "nano".to_string(),
+            InstalledPackage {
+                version: "8.2".to_string(),
+                sha256: "bbb".to_string(),
+            },
+        );
+        write_toml_atomic(
+            &paths.state_toml,
+            &InstalledState {
+                branch: "main".to_string(),
+                tree: "1111222233334444".to_string(),
+                profile: "core".to_string(),
+                synced_at: "1700000000".to_string(),
+                desired_apps: vec!["nano".to_string()],
+                local_overrides: BTreeMap::new(),
+                packages: installed_pkgs,
+            },
+        )
+        .unwrap();
+
+        let mut repos_map = BTreeMap::new();
+        repos_map.insert(
+            "default".to_string(),
+            RepoEntry {
+                branch: "main".to_string(),
+                src_url: Some("https://github.com/freeside-os/packages.git".to_string()),
+                bin_url: Some("https://repo.freeside.os".to_string()),
+                binary_only: false,
+                public_key: None,
+                keys_dir: None,
+                allow_unsigned: false,
+                allow_insecure_http: false,
+            },
+        );
+        write_toml_atomic(&paths.repos_toml, &ReposConfig { repos: repos_map }).unwrap();
+
+        write_toml_atomic(
+            &paths.packages_toml,
+            &DesiredConfig {
+                system: SystemConfig {
+                    profile: "server".to_string(),
+                    branch: Some("main".to_string()),
+                    tree: None,
+                    repo: None,
+                },
+                packages: DesiredPackages {
+                    apps: vec!["kitty".to_string()],
+                    local: BTreeMap::new(),
+                },
+            },
+        )
+        .unwrap();
+
+        write_toml_atomic(
+            &paths.repo_state_toml,
+            &RepoCheckState {
+                last_checked_at: Some("1700001000".to_string()),
+                last_repo_url: Some("https://repo.freeside.os".to_string()),
+                last_branch: Some("main".to_string()),
+                last_remote_tree: Some("9999888877776666".to_string()),
+                last_remote_updated_at: None,
+                last_error: Some("timeout".to_string()),
+                last_error_at: Some("1700001200".to_string()),
+            },
+        )
+        .unwrap();
+
+        let engine = SyncEngine::new(paths, backend);
+        let st = engine.status().unwrap();
+        assert!(st.drift_detected);
+        assert!(st.update_available);
+        assert_eq!(st.active_package_count, 2);
+        assert_eq!(st.pending_changes.add_packages, vec!["kitty"]);
+        assert_eq!(st.pending_changes.remove_packages, vec!["nano"]);
+        assert_eq!(st.pending_changes.profile_from.as_deref(), Some("core"));
+        assert_eq!(st.pending_changes.profile_to.as_deref(), Some("server"));
+        let repo = st.repo.unwrap();
+        assert_eq!(repo.last_checked_at.as_deref(), Some("1700001000"));
+        assert_eq!(repo.last_error.as_deref(), Some("timeout"));
+    }
+
+    #[test]
+    fn test_sync_records_repo_state_and_dry_run_details() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let pool_dir = dir.join("pool");
+        let backend = MockBackend::new(pool_dir.clone(), "@rootfs_gen0");
+        let paths = SyncPaths {
+            packages_toml: dir.join("etc/freeside/packages.toml"),
+            repos_toml: dir.join("etc/freeside/repos.toml"),
+            state_toml: pool_dir.join("@rootfs_gen0/usr/lib/freeside/state.toml"),
+            cache_dir: dir.join("var/cache/straylight/packages"),
+            sync_state_wal: dir.join("var/lib/freeside/sync-state.toml"),
+            repo_state_toml: dir.join("var/lib/freeside/repo-state.toml"),
+            pinned_gens_toml: dir.join("var/lib/freeside/pinned-generations.toml"),
+            boot_uki_dir: dir.join("boot/EFI/freeside"),
+            boot_entries_dir: dir.join("boot/loader/entries"),
+            lock_file: dir.join("run/straylight/sync.lock"),
+        };
+
+        let (tb_core, sha_core) =
+            build_pkg_tarball_bytes("corepkg", "1.0.0", "usr/bin/corepkg", b"core");
+        let (tb_kitty, sha_kitty) =
+            build_pkg_tarball_bytes("kitty", "0.38.0", "usr/bin/kitty", b"kitty");
+
+        let mut profiles_map = BTreeMap::new();
+        profiles_map.insert(
+            "core".to_string(),
+            crate::schema::ProfileDef {
+                packages: vec!["corepkg".to_string()],
+            },
+        );
+        let mut pkgs_map = BTreeMap::new();
+        pkgs_map.insert(
+            "corepkg".to_string(),
+            RepoPackage {
+                version: "1.0.0".to_string(),
+                tarball: Some(format!("objects/tgz/{}.tar.gz", sha_core)),
+                sha256: sha_core.clone(),
+                size: Some(tb_core.len() as u64),
+                caidx: None,
+                src_commit: None,
+                recipe_sha256: None,
+            },
+        );
+        pkgs_map.insert(
+            "kitty".to_string(),
+            RepoPackage {
+                version: "0.38.0".to_string(),
+                tarball: Some(format!("objects/tgz/{}.tar.gz", sha_kitty)),
+                sha256: sha_kitty.clone(),
+                size: Some(tb_kitty.len() as u64),
+                caidx: None,
+                src_commit: None,
+                recipe_sha256: None,
+            },
+        );
+        let mut tree = RepoTreeManifest {
+            tree: String::new(),
+            profiles: profiles_map,
+            packages: pkgs_map,
+        };
+        let tree_hash = compute_merkle_tree_hash(&tree);
+        tree.tree = tree_hash.clone();
+        let raw_tree = toml::to_string_pretty(&tree).unwrap();
+        let tree_sha = format!("{:x}", Sha256::digest(raw_tree.as_bytes()));
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/branches/main/head.toml".to_string(),
+            format!(
+                "branch = \"main\"\nupdated_at = \"2026-12-25T00:00:00Z\"\nlatest_tree = \"{}\"\ntree_sha256 = \"{}\"\n",
+                tree_hash, tree_sha
+            )
+            .into_bytes(),
+        );
+        routes.insert(format!("/trees/{}.toml", tree_hash), raw_tree.into_bytes());
+        routes.insert(format!("/objects/tgz/{}.tar.gz", sha_core), tb_core.clone());
+        routes.insert(
+            format!("/objects/tgz/{}.tar.gz", sha_kitty),
+            tb_kitty.clone(),
+        );
+        let (repo_url, stop, handle) = spawn_mock_http(routes);
+
+        let mut repos_map = BTreeMap::new();
+        repos_map.insert(
+            "default".to_string(),
+            RepoEntry {
+                branch: "main".to_string(),
+                src_url: Some("https://github.com/freeside-os/packages.git".to_string()),
+                bin_url: Some(repo_url),
+                binary_only: false,
+                public_key: None,
+                keys_dir: Some(dir.join("empty_keys").to_string_lossy().to_string()),
+                allow_unsigned: true,
+                allow_insecure_http: true,
+            },
+        );
+        write_toml_atomic(&paths.repos_toml, &ReposConfig { repos: repos_map }).unwrap();
+        write_toml_atomic(
+            &paths.packages_toml,
+            &DesiredConfig {
+                system: SystemConfig {
+                    profile: "core".to_string(),
+                    branch: Some("main".to_string()),
+                    tree: None,
+                    repo: None,
+                },
+                packages: DesiredPackages {
+                    apps: vec!["kitty".to_string()],
+                    local: BTreeMap::new(),
+                },
+            },
+        )
+        .unwrap();
+
+        let mut engine = SyncEngine::new(paths.clone(), backend);
+        // Dry-run must NOT write repo_state_toml, and should populate details
+        let plan = engine.sync(true, |_| {}).unwrap();
+        assert!(plan.changed);
+        assert!(!paths.repo_state_toml.exists());
+        assert_eq!(plan.installed_details.len(), 2);
+        assert_eq!(plan.download_packages, 2);
+        assert_eq!(plan.download_bytes, (tb_core.len() + tb_kitty.len()) as u64);
+
+        // Real sync writes repo_state_toml
+        let res = engine.sync(false, |_| {}).unwrap();
+        assert!(res.changed);
+        let rs: RepoCheckState = load_toml(&paths.repo_state_toml).unwrap();
+        assert!(rs.last_checked_at.is_some());
+        assert_eq!(rs.last_remote_tree.as_deref(), Some(tree_hash.as_str()));
+        assert!(rs.last_error.is_none());
+
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        // Next sync against stopped server records error while preserving last_checked_at
+        let err = engine.sync(false, |_| {}).unwrap_err();
+        assert!(matches!(err, StraylightError::Network(_)));
+        let rs_after: RepoCheckState = load_toml(&paths.repo_state_toml).unwrap();
+        assert_eq!(rs_after.last_checked_at, rs.last_checked_at);
+        assert!(rs_after.last_error.is_some());
+    }
+
+    #[test]
+    fn test_parse_duration_and_resolve_generation_selector() {
+        assert_eq!(parse_duration_secs("30s").unwrap(), 30);
+        assert_eq!(parse_duration_secs("15m").unwrap(), 900);
+        assert_eq!(parse_duration_secs("24h").unwrap(), 86_400);
+        assert_eq!(parse_duration_secs("14d").unwrap(), 14 * 86_400);
+        assert_eq!(parse_duration_secs("2w").unwrap(), 14 * 86_400);
+        assert!(parse_duration_secs("0d").is_err());
+        assert!(parse_duration_secs("5x").is_err());
+        assert!(parse_duration_secs("").is_err());
+
+        let gens = vec![
+            "@rootfs_gen0".to_string(),
+            "@rootfs_1_deadbeef".to_string(),
+            "@rootfs_2_cafebabe".to_string(),
+        ];
+        assert_eq!(
+            resolve_generation_selector(&gens, "@rootfs_1_deadbeef").unwrap(),
+            "@rootfs_1_deadbeef"
+        );
+        assert_eq!(
+            resolve_generation_selector(&gens, "0").unwrap(),
+            "@rootfs_gen0"
+        );
+        assert_eq!(
+            resolve_generation_selector(&gens, "gen1").unwrap(),
+            "@rootfs_1_deadbeef"
+        );
+        assert_eq!(
+            resolve_generation_selector(&gens, "cafe").unwrap(),
+            "@rootfs_2_cafebabe"
+        );
+        assert!(resolve_generation_selector(&gens, "99").is_err());
+    }
+
+    #[test]
+    fn test_generation_list_diff_pin_rollback_remove_and_prune() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let pool_dir = dir.join("pool");
+        let mut backend = MockBackend::new(pool_dir.clone(), "@rootfs_2_cafebabe");
+        fs::create_dir_all(pool_dir.join("@rootfs_gen0")).unwrap();
+        fs::create_dir_all(pool_dir.join("@rootfs_1_deadbeef")).unwrap();
+        fs::create_dir_all(pool_dir.join(STAGING_SUBVOL_NAME)).unwrap();
+        backend.generations = vec![
+            "@rootfs_gen0".to_string(),
+            "@rootfs_1_deadbeef".to_string(),
+            "@rootfs_2_cafebabe".to_string(),
+        ];
+
+        let paths = SyncPaths {
+            packages_toml: dir.join("etc/freeside/packages.toml"),
+            repos_toml: dir.join("etc/freeside/repos.toml"),
+            state_toml: pool_dir.join("@rootfs_2_cafebabe/usr/lib/freeside/state.toml"),
+            cache_dir: dir.join("var/cache/straylight/packages"),
+            sync_state_wal: dir.join("var/lib/freeside/sync-state.toml"),
+            repo_state_toml: dir.join("var/lib/freeside/repo-state.toml"),
+            pinned_gens_toml: dir.join("var/lib/freeside/pinned-generations.toml"),
+            boot_uki_dir: dir.join("boot/EFI/freeside"),
+            boot_entries_dir: dir.join("boot/loader/entries"),
+            lock_file: dir.join("run/straylight/sync.lock"),
+        };
+        fs::create_dir_all(&paths.boot_uki_dir).unwrap();
+        fs::create_dir_all(&paths.boot_entries_dir).unwrap();
+        fs::create_dir_all(&paths.cache_dir).unwrap();
+
+        let make_state =
+            |tree: &str, profile: &str, synced: &str, pkgs: Vec<(&str, &str, &str)>| {
+                let mut map = BTreeMap::new();
+                for (n, v, h) in pkgs {
+                    map.insert(
+                        n.to_string(),
+                        InstalledPackage {
+                            version: v.to_string(),
+                            sha256: h.to_string(),
+                        },
+                    );
+                }
+                InstalledState {
+                    branch: "main".to_string(),
+                    tree: tree.to_string(),
+                    profile: profile.to_string(),
+                    synced_at: synced.to_string(),
+                    desired_apps: vec![],
+                    local_overrides: BTreeMap::new(),
+                    packages: map,
+                }
+            };
+
+        let old_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_sub(30 * 86_400)
+            .to_string();
+        let new_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_sub(3600)
+            .to_string();
+
+        write_toml_atomic(
+            &pool_dir.join("@rootfs_gen0/usr/lib/freeside/state.toml"),
+            &make_state(
+                "gen0hash",
+                "core",
+                &old_ts,
+                vec![("bash", "5.2", "h1"), ("nano", "8.1", "h2")],
+            ),
+        )
+        .unwrap();
+        write_toml_atomic(
+            &pool_dir.join("@rootfs_1_deadbeef/usr/lib/freeside/state.toml"),
+            &make_state(
+                "deadbeef",
+                "core",
+                &new_ts,
+                vec![("bash", "5.2", "h1"), ("nano", "8.2", "h3")],
+            ),
+        )
+        .unwrap();
+        write_toml_atomic(
+            &pool_dir.join("@rootfs_2_cafebabe/usr/lib/freeside/state.toml"),
+            &make_state(
+                "cafebabe",
+                "server",
+                &new_ts,
+                vec![("bash", "5.2", "h1"), ("kitty", "0.38", "h4")],
+            ),
+        )
+        .unwrap();
+
+        // Boot entries + UKIs + orphan boot entry + unreferenced UKI
+        fs::write(paths.boot_uki_dir.join("uki-7.1.2.efi"), vec![1u8; 1024]).unwrap();
+        fs::write(paths.boot_uki_dir.join("uki-7.1.3.efi"), vec![2u8; 2048]).unwrap();
+        fs::write(paths.boot_uki_dir.join("uki-orphan.efi"), vec![3u8; 512]).unwrap();
+        fs::write(
+            paths.boot_entries_dir.join("freeside-gen0.conf"),
+            format_loader_entry("@rootfs_gen0", "uki-7.1.2.efi", DEFAULT_KERNEL_CMDLINE),
+        )
+        .unwrap();
+        fs::write(
+            paths.boot_entries_dir.join("freeside-1-deadbeef.conf"),
+            format_loader_entry(
+                "@rootfs_1_deadbeef",
+                "uki-7.1.3.efi",
+                DEFAULT_KERNEL_CMDLINE,
+            ),
+        )
+        .unwrap();
+        fs::write(
+            paths.boot_entries_dir.join("freeside-2-cafebabe.conf"),
+            format_loader_entry(
+                "@rootfs_2_cafebabe",
+                "uki-7.1.3.efi",
+                DEFAULT_KERNEL_CMDLINE,
+            ),
+        )
+        .unwrap();
+        fs::write(
+            paths.boot_entries_dir.join("freeside-9-stale.conf"),
+            format_loader_entry("@rootfs_9_stale", "uki-7.1.3.efi", DEFAULT_KERNEL_CMDLINE),
+        )
+        .unwrap();
+
+        // Cache: one protected local tarball + one prunable tarball
+        let local_tb = paths.cache_dir.join("localpkg-1.0.tar.gz");
+        let stale_tb = paths.cache_dir.join("oldpkg-1.0.tar.gz");
+        fs::write(&local_tb, vec![0u8; 400]).unwrap();
+        fs::write(&stale_tb, vec![0u8; 600]).unwrap();
+        let mut local_map = BTreeMap::new();
+        local_map.insert(
+            "localpkg".to_string(),
+            crate::schema::LocalPackageEntry {
+                path: local_tb.to_string_lossy().to_string(),
+                version: "1.0".to_string(),
+                sha256: "abc".to_string(),
+            },
+        );
+        write_toml_atomic(
+            &paths.packages_toml,
+            &DesiredConfig {
+                system: SystemConfig::default(),
+                packages: DesiredPackages {
+                    apps: vec![],
+                    local: local_map,
+                },
+            },
+        )
+        .unwrap();
+
+        let mut engine = SyncEngine::new(paths.clone(), backend);
+
+        // 1. list_generations detects sizes, cache stats, and orphans
+        let list = engine.list_generations().unwrap();
+        assert_eq!(list.generations.len(), 3);
+        assert_eq!(list.generations[0].number, 2);
+        assert!(list.generations[0].is_running);
+        assert!(list.generations[0].is_default);
+        assert_eq!(list.generations[0].kernel.as_deref(), Some("7.1.3"));
+        assert!(list.generations[0].total_bytes.is_some());
+        assert!(list.generations[0].exclusive_bytes.is_some());
+        assert_eq!(list.cache_files, 2);
+        assert_eq!(list.cache_bytes, 1000);
+        assert!(list.orphans.staging_subvolume);
+        assert_eq!(
+            list.orphans.orphan_boot_entries,
+            vec!["freeside-9-stale.conf"]
+        );
+        assert_eq!(list.orphans.unreferenced_ukis, vec!["uki-orphan.efi"]);
+
+        // 2. diff_generations compares gen0 -> running
+        let diff = engine.diff_generations("0", None).unwrap();
+        assert_eq!(diff.from, "@rootfs_gen0");
+        assert_eq!(diff.to, "@rootfs_2_cafebabe");
+        assert_eq!(diff.added.len(), 1);
+        assert_eq!(diff.added[0].name, "kitty");
+        assert_eq!(diff.removed.len(), 1);
+        assert_eq!(diff.removed[0].name, "nano");
+
+        // 3. Pin gen0 so remove/prune refuse to delete it
+        engine.set_generation_pinned("0", true).unwrap();
+        assert!(
+            engine
+                .remove_generations(&["0".to_string()], false)
+                .is_err()
+        );
+        assert!(
+            engine
+                .remove_generations(&["2".to_string()], false)
+                .is_err()
+        );
+
+        // Dry-run prune with keep=0, older-than=14d, clean_cache=true protects gen0 (pinned) & gen2 (running)
+        let dry = engine
+            .prune_with_options(0, false, true, Some(14 * 86_400), true)
+            .unwrap();
+        assert!(dry.dry_run);
+        assert!(
+            dry.removed_generations
+                .contains(&STAGING_SUBVOL_NAME.to_string())
+        );
+        assert!(
+            !dry.removed_generations
+                .contains(&"@rootfs_gen0".to_string())
+        );
+        assert!(
+            !dry.removed_generations
+                .contains(&"@rootfs_1_deadbeef".to_string())
+        ); // only 1h old
+        assert_eq!(dry.removed_cache_files, 1);
+        assert_eq!(dry.cache_freed_bytes, 600);
+        assert!(stale_tb.exists());
+
+        // Real prune cleans staging, orphan boot entry, orphan UKI, and stale tarball (preserving local_tb)
+        let pruned = engine
+            .prune_with_options(0, false, false, Some(14 * 86_400), true)
+            .unwrap();
+        assert!(!pool_dir.join(STAGING_SUBVOL_NAME).exists());
+        assert!(
+            !paths
+                .boot_entries_dir
+                .join("freeside-9-stale.conf")
+                .exists()
+        );
+        assert!(!paths.boot_uki_dir.join("uki-orphan.efi").exists());
+        assert!(!stale_tb.exists());
+        assert!(local_tb.exists());
+        assert_eq!(pruned.removed_cache_files, 1);
+
+        // 4. Unpin gen0 and explicitly remove it (dry-run then real) + GC uki-7.1.2.efi
+        engine.set_generation_pinned("gen0", false).unwrap();
+        let rm_dry = engine.remove_generations(&["0".to_string()], true).unwrap();
+        assert!(rm_dry.dry_run);
+        assert_eq!(rm_dry.removed_generations, vec!["@rootfs_gen0"]);
+        assert_eq!(rm_dry.removed_ukis, vec!["uki-7.1.2.efi"]);
+        assert!(pool_dir.join("@rootfs_gen0").exists());
+
+        let rm_real = engine
+            .remove_generations(&["0".to_string()], false)
+            .unwrap();
+        assert_eq!(rm_real.removed_generations, vec!["@rootfs_gen0"]);
+        assert!(!pool_dir.join("@rootfs_gen0").exists());
+        assert!(!paths.boot_entries_dir.join("freeside-gen0.conf").exists());
+        assert!(!paths.boot_uki_dir.join("uki-7.1.2.efi").exists());
+
+        // 5. Rollback with None selects gen1 (previous generation)
+        let rb = engine.rollback_generation(None).unwrap();
+        assert_eq!(rb.generation, "@rootfs_1_deadbeef");
+        assert_eq!(rb.previous_default, "@rootfs_2_cafebabe");
+        assert!(rb.reboot_required);
     }
 }
