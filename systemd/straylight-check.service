@@ -1,0 +1,10 @@
+[Unit]
+Description=Straylight Periodic Repository Metadata Check
+After=network-online.target straylightd.socket
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/straylight status --refresh --json
+StandardOutput=null
+StandardError=journal

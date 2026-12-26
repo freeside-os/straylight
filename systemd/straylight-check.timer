@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic Straylight Repository Metadata Check
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=6h
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

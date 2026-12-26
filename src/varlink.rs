@@ -627,7 +627,14 @@ impl VarlinkClient {
     }
 
     pub fn status(&mut self) -> Result<StatusResult, String> {
-        let val = self.call_raw("org.freeside.straylight.Status", serde_json::json!({}))?;
+        self.status_with_refresh(false)
+    }
+
+    pub fn status_with_refresh(&mut self, refresh: bool) -> Result<StatusResult, String> {
+        let val = self.call_raw(
+            "org.freeside.straylight.Status",
+            serde_json::json!({ "refresh": refresh }),
+        )?;
         let status_val = val.get("status").cloned().unwrap_or(val);
         serde_json::from_value(status_val).map_err(|e| format!("Invalid StatusResult: {}", e))
     }

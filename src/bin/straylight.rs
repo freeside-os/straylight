@@ -34,6 +34,9 @@ enum Commands {
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
+        /// Refresh repository metadata from upstream before reporting status
+        #[arg(long)]
+        refresh: bool,
     },
     /// Add package(s) to desired state (/etc/freeside/packages.toml)
     Add {
@@ -1110,9 +1113,9 @@ fn run_sync(
     Ok(())
 }
 
-fn run_status(as_json: bool) -> Result<(), String> {
+fn run_status(as_json: bool, refresh: bool) -> Result<(), String> {
     let mut client = VarlinkClient::connect(&socket_path())?;
-    let st = client.status()?;
+    let st = client.status_with_refresh(refresh)?;
     if as_json {
         let out = serde_json::to_string_pretty(&st)
             .map_err(|e| format!("Failed to serialize status: {}", e))?;
@@ -1569,7 +1572,7 @@ fn render_prune_result(res: &PruneResult, action_label: &str) -> String {
 
 fn execute(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Commands::Status { json } => run_status(json),
+        Commands::Status { json, refresh } => run_status(json, refresh),
         Commands::Add { packages } => {
             let mut client = VarlinkClient::connect(&socket_path())?;
             let apps = client.add_packages(&packages)?;
@@ -2174,7 +2177,19 @@ mod tests {
             Cli::try_parse_from(["straylight", "status", "--json"])
                 .unwrap()
                 .command,
-            Commands::Status { json: true }
+            Commands::Status {
+                json: true,
+                refresh: false
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["straylight", "status", "--refresh"])
+                .unwrap()
+                .command,
+            Commands::Status {
+                json: false,
+                refresh: true
+            }
         ));
         assert!(matches!(
             Cli::try_parse_from(["straylight", "add", "kitty", "fish"])

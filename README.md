@@ -16,7 +16,7 @@ Straylight is split into two binaries sharing a common library (`src/lib.rs`):
 
 ### System Generation & Package Management (via `straylightd`)
 ```bash
-straylight status [--json]               # Show active/pending generation, repo check, and pending changes
+straylight status [--refresh] [--json]    # Show active/pending generation, repo check, and pending changes
 straylight add <pkg...>                  # Add package(s) to /etc/freeside/packages.toml
 straylight remove <pkg...>               # Remove package(s) from /etc/freeside/packages.toml
 straylight sync [--dry-run]              # Reconcile desired state with upstream repo tree
@@ -40,6 +40,8 @@ straylight pkg install <tarball|name-ver> # Single-pass differential install int
 * `systemd/straylightd.socket` — Socket activation listener at `/run/straylightd.sock` (`0666`)
 * `systemd/straylightd.service` — On-demand daemon (`/usr/libexec/straylightd`)
 * `systemd/straylight-recover.service` — Boot-time crash recovery (`ConditionPathExists=/var/lib/freeside/sync-state.toml`)
+* `systemd/straylight-check.service` — Oneshot metadata check (`straylight status --refresh --json`)
+* `systemd/straylight-check.timer` — Periodic 6-hour timer triggering `straylight-check.service`
 * `polkit/org.freeside.straylight.policy` — Polkit actions `org.freeside.straylight.sync`, `org.freeside.straylight.manage-packages`, & `org.freeside.straylight.prune`
 * `polkit/10-straylight.rules` — Polkit rule granting `wheel` group passwordless access to `org.freeside.straylight.*` actions
 * `repos.toml` — Default upstream repository config (`/etc/freeside/repos.toml`, lowerdir `/usr/share/freeside/etc/freeside/repos.toml`)

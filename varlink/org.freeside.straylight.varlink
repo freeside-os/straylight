@@ -247,7 +247,7 @@ type ShowPackageResult (
 )
 
 method Hello(client_name: string, client_version: string, protocol_version: int) -> (info: HelloInfo)
-method Status() -> (status: StatusResult)
+method Status(refresh: ?bool) -> (status: StatusResult)
 method AddPackages(packages: []string) -> (apps: []string)
 method RemovePackages(packages: []string) -> (apps: []string)
 method Sync(dry_run: ?bool, add_packages: ?[]string, remove_packages: ?[]string) -> (event: ?ProgressEvent, result: ?SyncResult)

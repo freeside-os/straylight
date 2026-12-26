@@ -1008,9 +1008,65 @@ impl<B: SystemBackend> SyncEngine<B> {
         Ok((active, default_subvol, installed))
     }
 
+    fn refresh_repo_state(&self, desired: &DesiredConfig) {
+        let Ok((repo_url, target_branch, repo_policy)) = self.resolve_repo(desired) else {
+            return;
+        };
+        let client = match RepoClient::new(&repo_url, repo_policy) {
+            Ok(c) => c,
+            Err(e) => {
+                self.record_repo_check_error(&repo_url, &target_branch, &e);
+                return;
+            }
+        };
+        let head = match client.fetch_head(&target_branch) {
+            Ok(h) => h,
+            Err(e) => {
+                self.record_repo_check_error(&repo_url, &target_branch, &e);
+                return;
+            }
+        };
+        if let Err(e) = validate_tree_hash(&head.latest_tree) {
+            self.record_repo_check_error(&repo_url, &target_branch, &e);
+            return;
+        }
+        let updated_at = non_empty_opt(&head.updated_at);
+        if self.load_cached_tree(&head.latest_tree).is_some() {
+            self.record_repo_check_success(
+                &repo_url,
+                &target_branch,
+                Some(&head.latest_tree),
+                updated_at.as_deref(),
+            );
+            return;
+        }
+        let expected_sha = non_empty_opt(&head.tree_sha256);
+        match client.fetch_tree(&head.latest_tree, expected_sha.as_deref()) {
+            Ok(m) => {
+                self.save_cached_tree(&head.latest_tree, &m);
+                self.record_repo_check_success(
+                    &repo_url,
+                    &target_branch,
+                    Some(&head.latest_tree),
+                    updated_at.as_deref(),
+                );
+            }
+            Err(e) => {
+                self.record_repo_check_error(&repo_url, &target_branch, &e);
+            }
+        }
+    }
+
     pub fn status(&self) -> Result<StatusResult, StraylightError> {
+        self.status_with_refresh(false)
+    }
+
+    pub fn status_with_refresh(&self, refresh: bool) -> Result<StatusResult, StraylightError> {
         let desired: DesiredConfig = load_toml_or_default(&self.paths.packages_toml)
             .map_err(StraylightError::TransactionFailed)?;
+        if refresh {
+            self.refresh_repo_state(&desired);
+        }
         let active_subvolume = self
             .backend
             .active_subvolume()
@@ -2830,20 +2886,16 @@ impl<B: SystemBackend> SyncEngine<B> {
         } else {
             let head = match client.fetch_head(&target_branch) {
                 Ok(h) => {
-                    if !dry_run {
-                        self.record_repo_check_success(
-                            &repo_url,
-                            &target_branch,
-                            Some(&h.latest_tree),
-                            non_empty_opt(&h.updated_at).as_deref(),
-                        );
-                    }
+                    self.record_repo_check_success(
+                        &repo_url,
+                        &target_branch,
+                        Some(&h.latest_tree),
+                        non_empty_opt(&h.updated_at).as_deref(),
+                    );
                     h
                 }
                 Err(e) => {
-                    if !dry_run {
-                        self.record_repo_check_error(&repo_url, &target_branch, &e);
-                    }
+                    self.record_repo_check_error(&repo_url, &target_branch, &e);
                     return Err(e);
                 }
             };
@@ -2878,23 +2930,19 @@ impl<B: SystemBackend> SyncEngine<B> {
             let tree_manifest =
                 match client.fetch_tree(&target_tree_hash, expected_tree_sha256.as_deref()) {
                     Ok(m) => {
-                        if !dry_run {
-                            self.save_cached_tree(&target_tree_hash, &m);
-                            if is_pinned {
-                                self.record_repo_check_success(
-                                    &repo_url,
-                                    &target_branch,
-                                    None,
-                                    None,
-                                );
-                            }
+                        self.save_cached_tree(&target_tree_hash, &m);
+                        if is_pinned {
+                            self.record_repo_check_success(
+                                &repo_url,
+                                &target_branch,
+                                None,
+                                None,
+                            );
                         }
                         m
                     }
                     Err(e) => {
-                        if !dry_run {
-                            self.record_repo_check_error(&repo_url, &target_branch, &e);
-                        }
+                        self.record_repo_check_error(&repo_url, &target_branch, &e);
                         return Err(e);
                     }
                 };
@@ -2943,18 +2991,14 @@ impl<B: SystemBackend> SyncEngine<B> {
         let tree_manifest =
             match client.fetch_tree(&target_tree_hash, expected_tree_sha256.as_deref()) {
                 Ok(m) => {
-                    if !dry_run {
-                        self.save_cached_tree(&target_tree_hash, &m);
-                        if is_pinned {
-                            self.record_repo_check_success(&repo_url, &target_branch, None, None);
-                        }
+                    self.save_cached_tree(&target_tree_hash, &m);
+                    if is_pinned {
+                        self.record_repo_check_success(&repo_url, &target_branch, None, None);
                     }
                     m
                 }
                 Err(e) => {
-                    if !dry_run {
-                        self.record_repo_check_error(&repo_url, &target_branch, &e);
-                    }
+                    self.record_repo_check_error(&repo_url, &target_branch, &e);
                     return Err(e);
                 }
             };
@@ -4999,10 +5043,22 @@ mod tests {
         .unwrap();
 
         let mut engine = SyncEngine::new(paths.clone(), backend);
-        // Dry-run must NOT write repo_state_toml, and should populate details
+        // Dry-run records repo observation metadata and populates details without creating a generation
         let plan = engine.sync(true, |_| {}).unwrap();
         assert!(plan.changed);
-        assert!(!paths.repo_state_toml.exists());
+        assert!(plan.generation.is_none());
+        let rs_dry: RepoCheckState = load_toml(&paths.repo_state_toml).unwrap();
+        assert!(rs_dry.last_checked_at.is_some());
+        assert_eq!(rs_dry.last_remote_tree.as_deref(), Some(tree_hash.as_str()));
+        assert!(rs_dry.last_error.is_none());
+        let st_after_dry = engine.status().unwrap();
+        assert_eq!(
+            st_after_dry
+                .repo
+                .as_ref()
+                .and_then(|r| r.last_remote_tree.as_deref()),
+            Some(tree_hash.as_str())
+        );
         assert_eq!(plan.installed_details.len(), 2);
         assert_eq!(plan.download_packages, 2);
         assert_eq!(plan.download_bytes, (tb_core.len() + tb_kitty.len()) as u64);
@@ -5542,5 +5598,142 @@ mod tests {
         assert_eq!(show_core.profiles, vec!["core"]);
         assert_eq!(show_core.installed_size, Some(8));
         assert_eq!(show_core.files, vec!["usr/bin/corepkg"]);
+    }
+
+    #[test]
+    fn test_status_with_refresh_updates_and_soft_fails_offline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+
+        let pool_dir = dir.join("pool");
+        let backend = MockBackend::new(pool_dir, "@rootfs_1_oldtree1");
+
+        let paths = SyncPaths {
+            packages_toml: dir.join("etc/freeside/packages.toml"),
+            repos_toml: dir.join("etc/freeside/repos.toml"),
+            state_toml: dir.join("usr/lib/freeside/state.toml"),
+            cache_dir: dir.join("var/cache/straylight/packages"),
+            sync_state_wal: dir.join("var/lib/freeside/sync-state.toml"),
+            repo_state_toml: dir.join("var/lib/freeside/repo-state.toml"),
+            pinned_gens_toml: dir.join("var/lib/freeside/pinned-generations.toml"),
+            boot_uki_dir: dir.join("boot/EFI/freeside"),
+            boot_entries_dir: dir.join("boot/loader/entries"),
+            lock_file: dir.join("run/straylight/sync.lock"),
+        };
+
+        let mut installed_pkgs = BTreeMap::new();
+        installed_pkgs.insert(
+            "corepkg".to_string(),
+            InstalledPackage {
+                version: "1.0.0".to_string(),
+                sha256: "aaaa".to_string(),
+            },
+        );
+        write_toml_atomic(
+            &paths.state_toml,
+            &InstalledState {
+                tree: "1111222233334444".to_string(),
+                profile: "core".to_string(),
+                branch: "main".to_string(),
+                synced_at: "1700000000".to_string(),
+                desired_apps: vec![],
+                local_overrides: BTreeMap::new(),
+                packages: installed_pkgs,
+            },
+        )
+        .unwrap();
+
+        let mut profiles_map = BTreeMap::new();
+        profiles_map.insert(
+            "core".to_string(),
+            crate::schema::ProfileDef {
+                packages: vec!["corepkg".to_string()],
+            },
+        );
+        let mut pkgs_map = BTreeMap::new();
+        pkgs_map.insert(
+            "corepkg".to_string(),
+            RepoPackage {
+                version: "1.1.0".to_string(),
+                tarball: Some("objects/tgz/bbbb.tar.gz".to_string()),
+                sha256: "bbbb".to_string(),
+                size: Some(12),
+                ..Default::default()
+            },
+        );
+        let mut tree_manifest_obj = RepoTreeManifest {
+            tree: String::new(),
+            profiles: profiles_map,
+            packages: pkgs_map,
+        };
+        let tree_hash = compute_merkle_tree_hash(&tree_manifest_obj);
+        tree_manifest_obj.tree = tree_hash.clone();
+        let tree_toml = toml::to_string_pretty(&tree_manifest_obj).unwrap();
+        let tree_sha256 = format!("{:x}", Sha256::digest(tree_toml.as_bytes()));
+        let head_toml = format!(
+            "branch = \"main\"\nupdated_at = \"2026-12-26T12:00:00Z\"\nlatest_tree = \"{}\"\ntree_sha256 = \"{}\"\n",
+            tree_hash, tree_sha256
+        );
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/branches/main/head.toml".to_string(),
+            head_toml.into_bytes(),
+        );
+        routes.insert(format!("/trees/{}.toml", tree_hash), tree_toml.into_bytes());
+        let (repo_url, stop, handle) = spawn_mock_http(routes);
+
+        let mut repos_map = BTreeMap::new();
+        repos_map.insert(
+            "default".to_string(),
+            RepoEntry {
+                branch: "main".to_string(),
+                src_url: Some("https://github.com/freeside-os/packages.git".to_string()),
+                bin_url: Some(repo_url),
+                binary_only: false,
+                public_key: None,
+                keys_dir: Some(dir.join("empty_keys").to_string_lossy().to_string()),
+                allow_unsigned: true,
+                allow_insecure_http: true,
+            },
+        );
+        write_toml_atomic(&paths.repos_toml, &ReposConfig { repos: repos_map }).unwrap();
+        write_toml_atomic(
+            &paths.packages_toml,
+            &DesiredConfig {
+                system: SystemConfig {
+                    profile: "core".to_string(),
+                    branch: Some("main".to_string()),
+                    tree: None,
+                    repo: None,
+                },
+                packages: DesiredPackages::default(),
+            },
+        )
+        .unwrap();
+
+        let engine = SyncEngine::new(paths.clone(), backend);
+
+        // 1. Online refresh updates repo_state_toml, caches tree, and reports update_available
+        let st = engine.status_with_refresh(true).unwrap();
+        assert!(st.update_available);
+        let repo = st.repo.as_ref().unwrap();
+        assert_eq!(repo.last_remote_tree.as_deref(), Some(tree_hash.as_str()));
+        assert!(repo.last_checked_at.is_some());
+        assert!(repo.last_error.is_none());
+        assert!(engine.load_cached_tree(&tree_hash).is_some());
+
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        // 2. Offline refresh soft-fails: returns Ok(StatusResult) with last_error set, preserving last_checked_at & last_remote_tree
+        let st_off = engine.status_with_refresh(true).unwrap();
+        assert!(st_off.update_available);
+        let repo_off = st_off.repo.as_ref().unwrap();
+        assert_eq!(repo_off.last_checked_at, repo.last_checked_at);
+        assert_eq!(
+            repo_off.last_remote_tree.as_deref(),
+            Some(tree_hash.as_str())
+        );
+        assert!(repo_off.last_error.is_some());
     }
 }

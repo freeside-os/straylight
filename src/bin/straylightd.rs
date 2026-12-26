@@ -282,8 +282,13 @@ fn handle_client(mut stream: UnixStream, creds: PeerCredentials) {
                 );
             }
             "org.freeside.straylight.Status" => {
+                let refresh = req
+                    .parameters
+                    .get("refresh")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let engine = SyncEngine::new(SyncPaths::system_defaults(), LiveBtrfsBackend::new());
-                match engine.status() {
+                match engine.status_with_refresh(refresh) {
                     Ok(st) => {
                         send_reply(
                             &mut stream,
