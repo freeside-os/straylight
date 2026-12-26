@@ -270,6 +270,9 @@ fn handle_client(mut stream: UnixStream, creds: PeerCredentials) {
                         "gen-remove".to_string(),
                         "gen-rollback".to_string(),
                         "import-local".to_string(),
+                        "search".to_string(),
+                        "list".to_string(),
+                        "show".to_string(),
                     ],
                 };
                 send_reply(
@@ -870,6 +873,127 @@ fn handle_client(mut stream: UnixStream, creds: PeerCredentials) {
                         let _ = write_message(
                             &mut stream,
                             &error_reply("org.freeside.straylight.IntegrityError", &e),
+                        );
+                    }
+                }
+            }
+            "org.freeside.straylight.SearchPackages" => {
+                let queries: Vec<String> = req
+                    .parameters
+                    .get("queries")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let group = req.parameters.get("group").and_then(|v| v.as_str());
+                let refresh = req
+                    .parameters
+                    .get("refresh")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let offline = req
+                    .parameters
+                    .get("offline")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let engine = SyncEngine::new(SyncPaths::system_defaults(), LiveBtrfsBackend::new());
+                match engine.search_packages(&queries, group, refresh, offline) {
+                    Ok(res) => {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &ok_reply(serde_json::json!({ "result": res }), false),
+                        );
+                    }
+                    Err(e) => {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &error_reply(e.varlink_error_code(), e.message()),
+                        );
+                    }
+                }
+            }
+            "org.freeside.straylight.ListPackages" => {
+                let explicit = req
+                    .parameters
+                    .get("explicit")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let local = req
+                    .parameters
+                    .get("local")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let upgradable = req
+                    .parameters
+                    .get("upgradable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let generation = req.parameters.get("generation").and_then(|v| v.as_str());
+                let refresh = req
+                    .parameters
+                    .get("refresh")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let offline = req
+                    .parameters
+                    .get("offline")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let engine = SyncEngine::new(SyncPaths::system_defaults(), LiveBtrfsBackend::new());
+                match engine.list_packages(explicit, local, upgradable, generation, refresh, offline)
+                {
+                    Ok(res) => {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &ok_reply(serde_json::json!({ "result": res }), false),
+                        );
+                    }
+                    Err(e) => {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &error_reply(e.varlink_error_code(), e.message()),
+                        );
+                    }
+                }
+            }
+            "org.freeside.straylight.ShowPackage" => {
+                let name = req
+                    .parameters
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let files = req
+                    .parameters
+                    .get("files")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let generation = req.parameters.get("generation").and_then(|v| v.as_str());
+                let refresh = req
+                    .parameters
+                    .get("refresh")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let offline = req
+                    .parameters
+                    .get("offline")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let engine = SyncEngine::new(SyncPaths::system_defaults(), LiveBtrfsBackend::new());
+                match engine.show_package(name, files, generation, refresh, offline) {
+                    Ok(res) => {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &ok_reply(serde_json::json!({ "result": res }), false),
+                        );
+                    }
+                    Err(e) => {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &error_reply(e.varlink_error_code(), e.message()),
                         );
                     }
                 }

@@ -39,6 +39,7 @@ struct ProfileInputDef {
 #[derive(Debug, Clone)]
 struct LoadedPackageManifest {
     version: String,
+    description: String,
     group: Option<String>,
     dependencies: Vec<String>,
 }
@@ -514,6 +515,20 @@ pub fn compute_recipe_sha256(pkg_dir: &Path) -> Result<String, StraylightError> 
 pub fn read_tarball_manifest_and_provenance(
     tarball_path: &Path,
 ) -> Result<(String, String, Option<BuildProvenance>), StraylightError> {
+    let (pkg, provenance) = read_tarball_package_meta_and_provenance(tarball_path)?;
+    let version = pkg.version_string();
+    let name = pkg.name.ok_or_else(|| {
+        StraylightError::InvalidInput(format!(
+            "meta/package.manifest in {} missing package.name",
+            tarball_path.display()
+        ))
+    })?;
+    Ok((name, version, provenance))
+}
+
+fn read_tarball_package_meta_and_provenance(
+    tarball_path: &Path,
+) -> Result<(crate::schema::PackageMeta, Option<BuildProvenance>), StraylightError> {
     let file = fs::File::open(tarball_path).map_err(io_err)?;
     let gz = GzDecoder::new(file);
     let mut archive = Archive::new(gz);
@@ -557,13 +572,17 @@ pub fn read_tarball_manifest_and_provenance(
             e
         ))
     })?;
-    let version = parsed.package.version_string();
-    let name = parsed.package.name.ok_or_else(|| {
-        StraylightError::InvalidInput(format!(
+    if parsed
+        .package
+        .name
+        .as_deref()
+        .is_none_or(|n| n.trim().is_empty())
+    {
+        return Err(StraylightError::InvalidInput(format!(
             "meta/package.manifest in {} missing package.name",
             tarball_path.display()
-        ))
-    })?;
+        )));
+    }
     let provenance = match build_text {
         Some(raw) => Some(toml::from_str::<BuildProvenance>(&raw).map_err(|e| {
             StraylightError::InvalidInput(format!(
@@ -574,7 +593,7 @@ pub fn read_tarball_manifest_and_provenance(
         })?),
         None => None,
     };
-    Ok((name, version, provenance))
+    Ok((parsed.package, provenance))
 }
 
 fn load_all_package_manifests(
@@ -621,6 +640,7 @@ fn load_all_package_manifests(
             name,
             LoadedPackageManifest {
                 version,
+                description: parsed.package.description,
                 group: parsed.package.group,
                 dependencies: parsed.package.dependencies,
             },
@@ -838,6 +858,10 @@ pub fn generate_repo(opts: &GenerateRepoOptions) -> Result<GenerateRepoResult, S
                     caidx: None,
                     src_commit: None,
                     recipe_sha256: None,
+                    description: (!m.description.trim().is_empty())
+                        .then(|| m.description.clone()),
+                    group: m.group.clone(),
+                    dependencies: m.dependencies.clone(),
                 },
             );
         }
@@ -845,7 +869,9 @@ pub fn generate_repo(opts: &GenerateRepoOptions) -> Result<GenerateRepoResult, S
 
     for tarball in &opts.add_tarballs {
         verify_tarball_integrity(tarball).map_err(StraylightError::Integrity)?;
-        let (pkg_name, version, provenance) = read_tarball_manifest_and_provenance(tarball)?;
+        let (pkg_meta, provenance) = read_tarball_package_meta_and_provenance(tarball)?;
+        let version = pkg_meta.version_string();
+        let pkg_name = pkg_meta.name.unwrap_or_default();
         let sha256 = compute_sha256_of_file(tarball).map_err(StraylightError::TransactionFailed)?;
         let size = fs::metadata(tarball).map_err(io_err)?.len();
         let rel = format!("objects/tgz/{}.tar.gz", sha256);
@@ -866,6 +892,10 @@ pub fn generate_repo(opts: &GenerateRepoOptions) -> Result<GenerateRepoResult, S
                 caidx: None,
                 src_commit,
                 recipe_sha256,
+                description: (!pkg_meta.description.trim().is_empty())
+                    .then_some(pkg_meta.description),
+                group: pkg_meta.group,
+                dependencies: pkg_meta.dependencies,
             },
         );
     }
@@ -1299,5 +1329,70 @@ packages = ["openssh"]
             sign_manifest_bytes(b"d\n", b"p", &sk_hex)
         );
         assert!(load_ed25519_signing_key(&bad_path).is_err());
+    }
+
+    #[test]
+    fn test_generate_repo_populates_package_metadata_from_manifests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let packages_dir = tmp.path().join("packages");
+        let tarballs_dir = tmp.path().join("tarballs");
+        let out_dir = tmp.path().join("repo");
+        fs::create_dir_all(&tarballs_dir).unwrap();
+
+        let pkg_dir = packages_dir.join("ripgrep");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("package.manifest"),
+            "[package]\nname = \"ripgrep\"\nversion = \"14.1.1\"\ndescription = \"Fast line-oriented search\"\ngroup = \"tools\"\ndependencies = [\"musl\"]\n",
+        )
+        .unwrap();
+        let profiles_path = tmp.path().join("profiles.toml");
+        fs::write(
+            &profiles_path,
+            "[profiles.core]\npackages = [\"ripgrep\"]\n",
+        )
+        .unwrap();
+
+        let tb_path = tarballs_dir.join("ripgrep-14.1.1-1.tar.gz");
+        {
+            let file = fs::File::create(&tb_path).unwrap();
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            let manifest_bytes =
+                b"[package]\nname = \"ripgrep\"\nversion = \"14.1.1\"\ndescription = \"Fast line-oriented search\"\ngroup = \"tools\"\ndependencies = [\"musl\"]\n";
+            let files_bytes = b"files = []\n";
+            for (name, bytes) in [
+                ("meta/package.manifest", manifest_bytes.as_slice()),
+                ("meta/files.toml", files_bytes.as_slice()),
+            ] {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(bytes.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, name, bytes).unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let res = generate_repo(&GenerateRepoOptions {
+            packages_dir,
+            tarballs_dir: Some(tarballs_dir),
+            profiles_path,
+            output_dir: out_dir,
+            branch: "main".to_string(),
+            copy_artifacts: false,
+            signing_key: None,
+            base_tree: None,
+            add_tarballs: vec![],
+        })
+        .unwrap();
+        let tree: RepoTreeManifest = load_toml(&res.tree_path).unwrap();
+        let rg = &tree.packages["ripgrep"];
+        assert_eq!(
+            rg.description.as_deref(),
+            Some("Fast line-oriented search")
+        );
+        assert_eq!(rg.group.as_deref(), Some("tools"));
+        assert_eq!(rg.dependencies, vec!["musl"]);
     }
 }

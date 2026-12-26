@@ -11,8 +11,9 @@ use straylight::install;
 use straylight::sync::parse_duration_secs;
 use straylight::upload::{UploadOptions, upload_packages};
 use straylight::varlink::{
-    DEFAULT_SOCKET_PATH, GenerationDiffResult, GenerationListResult, PackageChange, PruneResult,
-    StatusResult, SyncResult, VarlinkClient,
+    DEFAULT_SOCKET_PATH, GenerationDiffResult, GenerationListResult, ListPackagesResult,
+    PackageChange, PruneResult, SearchPackagesResult, ShowPackageResult, StatusResult, SyncResult,
+    VarlinkClient,
 };
 
 #[derive(Parser, Debug)]
@@ -51,6 +52,70 @@ enum Commands {
         /// Compute delta without modifying Btrfs or /boot
         #[arg(short = 'n', long)]
         dry_run: bool,
+    },
+    /// Search available packages in the repository tree
+    Search {
+        /// Search term(s) matched against package name, description, and group
+        #[arg(required = true)]
+        queries: Vec<String>,
+        /// Filter results to a specific package group
+        #[arg(long)]
+        group: Option<String>,
+        /// Force refreshing repository metadata from upstream
+        #[arg(long, conflicts_with = "offline")]
+        refresh: bool,
+        /// Use cached repository metadata only (do not contact network)
+        #[arg(long, conflicts_with = "refresh")]
+        offline: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List installed packages in the running or specified generation
+    #[command(visible_alias = "ls")]
+    List {
+        /// Show only explicitly requested packages (apps + local overrides)
+        #[arg(long)]
+        explicit: bool,
+        /// Show only locally overridden packages
+        #[arg(long)]
+        local: bool,
+        /// Show only packages with updates available in the repository tree
+        #[arg(long)]
+        upgradable: bool,
+        /// Inspect a specific generation (name, number, genN, or hash prefix)
+        #[arg(long = "gen", value_name = "GEN")]
+        target_gen: Option<String>,
+        /// Force refreshing repository metadata from upstream
+        #[arg(long, conflicts_with = "offline")]
+        refresh: bool,
+        /// Use cached repository metadata only (do not contact network)
+        #[arg(long, conflicts_with = "refresh")]
+        offline: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show detailed metadata for an installed or available package
+    #[command(visible_alias = "info")]
+    Show {
+        /// Package name to inspect
+        package: String,
+        /// Include owned file paths (when installed)
+        #[arg(short = 'f', long)]
+        files: bool,
+        /// Inspect package as installed in a specific generation
+        #[arg(long = "gen", value_name = "GEN")]
+        target_gen: Option<String>,
+        /// Force refreshing repository metadata from upstream
+        #[arg(long, conflicts_with = "offline")]
+        refresh: bool,
+        /// Use cached repository metadata only (do not contact network)
+        #[arg(long, conflicts_with = "refresh")]
+        offline: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Inspect, compare, pin, roll back, remove, and prune system generations
     Gen {
@@ -1695,7 +1760,400 @@ fn execute(cli: Cli) -> Result<(), String> {
             );
             Ok(())
         }
+        Commands::Search {
+            queries,
+            group,
+            refresh,
+            offline,
+            json,
+        } => {
+            let mut client = VarlinkClient::connect(&socket_path())?;
+            let res = client.search_packages(&queries, group.as_deref(), refresh, offline)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else {
+                print!("{}", render_search_results(&res));
+            }
+            Ok(())
+        }
+        Commands::List {
+            explicit,
+            local,
+            upgradable,
+            target_gen,
+            refresh,
+            offline,
+            json,
+        } => {
+            let mut client = VarlinkClient::connect(&socket_path())?;
+            let res = client.list_packages(
+                explicit,
+                local,
+                upgradable,
+                target_gen.as_deref(),
+                refresh,
+                offline,
+            )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else {
+                print!("{}", render_list_packages(&res));
+            }
+            Ok(())
+        }
+        Commands::Show {
+            package,
+            files,
+            target_gen,
+            refresh,
+            offline,
+            json,
+        } => {
+            let mut client = VarlinkClient::connect(&socket_path())?;
+            let res = client.show_package(
+                &package,
+                files,
+                target_gen.as_deref(),
+                refresh,
+                offline,
+            )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else {
+                print!("{}", render_show_package(&res));
+            }
+            Ok(())
+        }
     }
+}
+
+fn render_search_results(res: &SearchPackagesResult) -> String {
+    let mut out = String::new();
+    if let Some(warn) = &res.warning {
+        let _ = writeln!(out, "{} {}", style("!").yellow().bold(), style(warn).dim());
+    }
+    if res.results.is_empty() {
+        let _ = writeln!(out, "{}", style("No matching packages found.").dim());
+        return out;
+    }
+
+    for hit in &res.results {
+        let mut badges = Vec::new();
+        if let Some(iv) = &hit.installed_version {
+            if hit.is_local {
+                badges.push(style("[installed, local]".to_string()).yellow().to_string());
+            } else if hit.update_available {
+                let ver_info = if iv == &hit.version {
+                    format!("[installed: {} (rebuilt)]", iv)
+                } else {
+                    format!("[installed: {} → {}]", iv, hit.version)
+                };
+                badges.push(style(ver_info).cyan().to_string());
+            } else {
+                badges.push(style("[installed]".to_string()).green().to_string());
+            }
+        }
+        if hit.pending_add {
+            badges.push(style("[pending add]".to_string()).cyan().to_string());
+        }
+        if hit.pending_remove {
+            badges.push(style("[pending remove]".to_string()).red().to_string());
+        }
+        let group_str = hit
+            .group
+            .as_deref()
+            .map(|g| format!(" {}", style(format!("({})", g)).dim()))
+            .unwrap_or_default();
+        let badge_str = if badges.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", badges.join(" "))
+        };
+
+        let _ = writeln!(
+            out,
+            "{}  {}{}{}",
+            style(&hit.name).bold(),
+            style(&hit.version).dim(),
+            group_str,
+            badge_str
+        );
+        if let Some(desc) = &hit.description
+            && !desc.trim().is_empty()
+        {
+            let _ = writeln!(out, "    {}", desc.trim());
+        }
+    }
+    out
+}
+
+fn render_list_packages(res: &ListPackagesResult) -> String {
+    let mut out = String::new();
+    let mut meta = Vec::new();
+    if let Some(prof) = &res.profile {
+        meta.push(format!("profile {}", prof));
+    }
+    if let Some(br) = &res.branch {
+        meta.push(br.clone());
+    }
+    if let Some(tr) = &res.tree {
+        meta.push(format!("tree {}", short_hash(tr)));
+    }
+    let meta_str = if meta.is_empty() {
+        String::new()
+    } else {
+        format!("  {}", style(format!("({})", meta.join(" · "))).dim())
+    };
+    let _ = writeln!(
+        out,
+        "{}  {}{}",
+        style("Installed Packages").bold(),
+        style(&res.generation).cyan(),
+        meta_str
+    );
+    if let Some(warn) = &res.warning {
+        let _ = writeln!(out, "  {} {}", style("!").yellow().bold(), style(warn).dim());
+    }
+
+    if res.packages.is_empty() {
+        let _ = writeln!(out, "\n  {}", style("(no packages matched)").dim());
+        return out;
+    }
+
+    let has_upgradable = res.packages.iter().any(|p| p.upgradable);
+    let mut name_w = "NAME".len();
+    let mut ver_w = "VERSION".len();
+    let mut orig_w = "ORIGIN".len();
+    for p in &res.packages {
+        name_w = name_w.max(p.name.len());
+        let ver_disp = if p.upgradable {
+            if p.rebuilt {
+                format!("{} (rebuilt)", p.version)
+            } else if let Some(av) = &p.available_version {
+                format!("{} → {}", p.version, av)
+            } else {
+                p.version.clone()
+            }
+        } else {
+            p.version.clone()
+        };
+        ver_w = ver_w.max(ver_disp.len());
+        orig_w = orig_w.max(p.origin.len());
+    }
+
+    let fourth_hdr = if has_upgradable {
+        "DESCRIPTION / STATUS"
+    } else {
+        "DESCRIPTION"
+    };
+    let _ = writeln!(
+        out,
+        "\n  {:<name_w$}  {:<ver_w$}  {:<orig_w$}  {}",
+        style("NAME").bold(),
+        style("VERSION").bold(),
+        style("ORIGIN").bold(),
+        style(fourth_hdr).bold(),
+    );
+
+    for p in &res.packages {
+        let ver_disp = if p.upgradable {
+            if p.rebuilt {
+                format!("{} (rebuilt)", p.version)
+            } else if let Some(av) = &p.available_version {
+                format!("{} → {}", p.version, av)
+            } else {
+                p.version.clone()
+            }
+        } else {
+            p.version.clone()
+        };
+        let ver_styled = if p.upgradable {
+            style(format!("{:<ver_w$}", ver_disp)).yellow().to_string()
+        } else {
+            format!("{:<ver_w$}", ver_disp)
+        };
+        let orig_styled = match p.origin.as_str() {
+            "app" => style(format!("{:<orig_w$}", p.origin)).green().to_string(),
+            "local" => style(format!("{:<orig_w$}", p.origin)).yellow().to_string(),
+            _ => style(format!("{:<orig_w$}", p.origin)).dim().to_string(),
+        };
+        let desc = p.description.as_deref().unwrap_or("");
+        let _ = writeln!(
+            out,
+            "  {:<name_w$}  {}  {}  {}",
+            p.name,
+            ver_styled,
+            orig_styled,
+            style(desc).dim()
+        );
+    }
+    let _ = writeln!(out, "\n  {} package(s)", style(res.packages.len()).bold());
+    out
+}
+
+fn render_show_package(res: &ShowPackageResult) -> String {
+    let mut out = String::new();
+    let mut badges = Vec::new();
+    if res.installed {
+        if res.origin.as_deref() == Some("local") {
+            badges.push(style("Installed (local)").yellow().bold().to_string());
+        } else if res.update_available {
+            badges.push(style("Update available").cyan().bold().to_string());
+        } else {
+            badges.push(style("Installed").green().bold().to_string());
+        }
+    } else if res.available {
+        badges.push(style("Available").cyan().to_string());
+    }
+    if res.pending_add {
+        badges.push(style("Pending add").cyan().to_string());
+    }
+    if res.pending_remove {
+        badges.push(style("Pending remove").red().to_string());
+    }
+
+    let _ = writeln!(
+        out,
+        "{}  {}",
+        style(&res.name).bold(),
+        badges.join("  ·  ")
+    );
+    if let Some(warn) = &res.warning {
+        let _ = writeln!(out, "  {} {}", style("!").yellow().bold(), style(warn).dim());
+    }
+    let _ = writeln!(out);
+
+    if let Some(iv) = &res.installed_version {
+        let _ = writeln!(out, "  {:<15} {}", style("Version").bold(), iv);
+        if res.update_available
+            && let Some(av) = &res.available_version
+        {
+            let note = if res.rebuilt {
+                format!("{} (rebuilt)", av)
+            } else {
+                av.clone()
+            };
+            let _ = writeln!(
+                out,
+                "  {:<15} {}",
+                style("Available").bold(),
+                style(note).cyan()
+            );
+        }
+    } else if let Some(av) = &res.available_version {
+        let _ = writeln!(out, "  {:<15} {}", style("Version").bold(), av);
+    }
+
+    if let Some(grp) = &res.group {
+        let _ = writeln!(out, "  {:<15} {}", style("Group").bold(), grp);
+    }
+    if let Some(desc) = &res.description {
+        let _ = writeln!(out, "  {:<15} {}", style("Description").bold(), desc);
+    }
+    if let Some(orig) = &res.origin {
+        let _ = writeln!(out, "  {:<15} {}", style("Origin").bold(), orig);
+    }
+    if let Some(gen_name) = &res.generation {
+        let _ = writeln!(out, "  {:<15} {}", style("Generation").bold(), gen_name);
+    }
+    if !res.profiles.is_empty() {
+        let _ = writeln!(
+            out,
+            "  {:<15} {}",
+            style("Profiles").bold(),
+            res.profiles.join(", ")
+        );
+    }
+    let deps_str = if res.dependencies.is_empty() {
+        style("(none)".to_string()).dim().to_string()
+    } else {
+        res.dependencies.join(", ")
+    };
+    let _ = writeln!(out, "  {:<15} {}", style("Depends On").bold(), deps_str);
+    let rdeps_str = if res.required_by.is_empty() {
+        style("(none)".to_string()).dim().to_string()
+    } else {
+        res.required_by.join(", ")
+    };
+    let _ = writeln!(out, "  {:<15} {}", style("Required By").bold(), rdeps_str);
+
+    if let Some(sz) = res.download_size {
+        let _ = writeln!(
+            out,
+            "  {:<15} {}",
+            style("Download Size").bold(),
+            format_bytes(sz)
+        );
+    }
+    if let Some(sz) = res.installed_size {
+        let _ = writeln!(
+            out,
+            "  {:<15} {}",
+            style("Installed Size").bold(),
+            format_bytes(sz)
+        );
+    }
+    if res.available {
+        let _ = writeln!(
+            out,
+            "  {:<15} {}",
+            style("Cached").bold(),
+            if res.cached { "yes" } else { "no" }
+        );
+    }
+    if let Some(sha) = &res.installed_sha256 {
+        let _ = writeln!(
+            out,
+            "  {:<15} {}",
+            style("Installed SHA").bold(),
+            style(short_hash(sha)).dim()
+        );
+    }
+    if let Some(sha) = &res.available_sha256 {
+        let _ = writeln!(
+            out,
+            "  {:<15} {}",
+            style("Repo SHA").bold(),
+            style(short_hash(sha)).dim()
+        );
+    }
+    if let Some(commit) = &res.src_commit {
+        let _ = writeln!(
+            out,
+            "  {:<15} {}",
+            style("Source Commit").bold(),
+            style(short_hash(commit)).dim()
+        );
+    }
+    if let Some(cnt) = res.file_count {
+        let hint = if res.files.is_empty() && cnt > 0 {
+            " (use --files to list)"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "  {:<15} {}{}",
+            style("Files").bold(),
+            cnt,
+            style(hint).dim()
+        );
+    }
+    if !res.files.is_empty() {
+        for f in &res.files {
+            let _ = writeln!(out, "    {}", f);
+        }
+    }
+    out
 }
 
 fn main() {
@@ -1763,6 +2221,28 @@ mod tests {
                 command: GenCommands::Diff { .. }
             }
         ));
+        assert!(matches!(
+            Cli::try_parse_from(["straylight", "search", "kitty", "--group", "apps", "--offline"])
+                .unwrap()
+                .command,
+            Commands::Search { offline: true, .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["straylight", "ls", "--explicit", "--gen", "1"])
+                .unwrap()
+                .command,
+            Commands::List { explicit: true, .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["straylight", "info", "kitty", "-f"])
+                .unwrap()
+                .command,
+            Commands::Show { files: true, .. }
+        ));
+        assert!(
+            Cli::try_parse_from(["straylight", "search", "kitty", "--refresh", "--offline"])
+                .is_err()
+        );
         assert!(matches!(
             Cli::try_parse_from(["straylight", "gen", "rollback", "1"])
                 .unwrap()
@@ -2156,5 +2636,79 @@ mod tests {
         assert!(prune_out.contains("generations 100.0 MiB"));
         assert!(prune_out.contains("/boot 20.0 MiB"));
         assert!(prune_out.contains("cache 30.0 MiB"));
+    }
+
+    #[test]
+    fn test_render_search_list_show() {
+        use straylight::varlink::{ListedPackage, SearchPackageHit};
+
+        let search = SearchPackagesResult {
+            branch: Some("main".to_string()),
+            tree: Some("abcd1234".to_string()),
+            warning: None,
+            results: vec![SearchPackageHit {
+                name: "kitty".to_string(),
+                version: "0.39.1".to_string(),
+                description: Some("GPU terminal emulator".to_string()),
+                group: Some("apps".to_string()),
+                installed_version: Some("0.38.0".to_string()),
+                installed_sha256: Some("old".to_string()),
+                repo_sha256: "new".to_string(),
+                is_local: false,
+                pending_add: false,
+                pending_remove: false,
+                update_available: true,
+            }],
+        };
+        let s_out = render_search_results(&search);
+        assert!(s_out.contains("kitty"));
+        assert!(s_out.contains("0.38.0 → 0.39.1"));
+
+        let list = ListPackagesResult {
+            generation: "@rootfs_1_abcd1234".to_string(),
+            profile: Some("dev".to_string()),
+            branch: Some("main".to_string()),
+            tree: Some("abcd1234".to_string()),
+            warning: None,
+            packages: vec![ListedPackage {
+                name: "kitty".to_string(),
+                version: "0.38.0".to_string(),
+                sha256: "old".to_string(),
+                origin: "app".to_string(),
+                group: Some("apps".to_string()),
+                description: Some("GPU terminal emulator".to_string()),
+                available_version: Some("0.39.1".to_string()),
+                available_sha256: Some("new".to_string()),
+                upgradable: true,
+                rebuilt: false,
+            }],
+        };
+        let l_out = render_list_packages(&list);
+        assert!(l_out.contains("Installed Packages"));
+        assert!(l_out.contains("0.38.0 → 0.39.1"));
+        assert!(l_out.contains("1 package(s)"));
+
+        let show = ShowPackageResult {
+            name: "kitty".to_string(),
+            installed: true,
+            available: true,
+            installed_version: Some("0.38.0".to_string()),
+            available_version: Some("0.39.1".to_string()),
+            update_available: true,
+            origin: Some("app".to_string()),
+            description: Some("GPU terminal emulator".to_string()),
+            dependencies: vec!["musl".to_string()],
+            required_by: vec![],
+            profiles: vec!["dev".to_string()],
+            download_size: Some(2048),
+            installed_size: Some(4096),
+            file_count: Some(1),
+            files: vec!["usr/bin/kitty".to_string()],
+            ..Default::default()
+        };
+        let sh_out = render_show_package(&show);
+        assert!(sh_out.contains("Update available"));
+        assert!(sh_out.contains("Depends On"));
+        assert!(sh_out.contains("usr/bin/kitty"));
     }
 }

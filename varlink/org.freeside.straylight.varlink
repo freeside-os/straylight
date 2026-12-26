@@ -172,6 +172,80 @@ type PruneResult (
     removed_cache_files: int
 )
 
+type SearchPackageHit (
+    name: string,
+    version: string,
+    description: ?string,
+    group: ?string,
+    installed_version: ?string,
+    installed_sha256: ?string,
+    repo_sha256: string,
+    is_local: bool,
+    pending_add: bool,
+    pending_remove: bool,
+    update_available: bool
+)
+
+type SearchPackagesResult (
+    branch: ?string,
+    tree: ?string,
+    warning: ?string,
+    results: []SearchPackageHit
+)
+
+type ListedPackage (
+    name: string,
+    version: string,
+    sha256: string,
+    origin: string,
+    group: ?string,
+    description: ?string,
+    available_version: ?string,
+    available_sha256: ?string,
+    upgradable: bool,
+    rebuilt: bool
+)
+
+type ListPackagesResult (
+    generation: string,
+    profile: ?string,
+    branch: ?string,
+    tree: ?string,
+    warning: ?string,
+    packages: []ListedPackage
+)
+
+type ShowPackageResult (
+    name: string,
+    installed: bool,
+    available: bool,
+    installed_version: ?string,
+    available_version: ?string,
+    installed_sha256: ?string,
+    available_sha256: ?string,
+    update_available: bool,
+    rebuilt: bool,
+    origin: ?string,
+    pending_add: bool,
+    pending_remove: bool,
+    description: ?string,
+    group: ?string,
+    dependencies: []string,
+    required_by: []string,
+    profiles: []string,
+    download_size: ?int,
+    installed_size: ?int,
+    cached: bool,
+    src_commit: ?string,
+    recipe_sha256: ?string,
+    generation: ?string,
+    branch: ?string,
+    tree: ?string,
+    file_count: ?int,
+    files: []string,
+    warning: ?string
+)
+
 method Hello(client_name: string, client_version: string, protocol_version: int) -> (info: HelloInfo)
 method Status() -> (status: StatusResult)
 method AddPackages(packages: []string) -> (apps: []string)
@@ -184,6 +258,9 @@ method PinGeneration(generation: string, pinned: bool) -> (result: PinResult)
 method RemoveGenerations(generations: []string, dry_run: ?bool) -> (result: PruneResult)
 method RollbackGeneration(generation: ?string) -> (result: RollbackResult)
 method ImportLocalPackage(filename: string) -> (imported: LocalImportResult)
+method SearchPackages(queries: []string, group: ?string, refresh: ?bool, offline: ?bool) -> (result: SearchPackagesResult)
+method ListPackages(explicit: ?bool, local: ?bool, upgradable: ?bool, generation: ?string, refresh: ?bool, offline: ?bool) -> (result: ListPackagesResult)
+method ShowPackage(name: string, files: ?bool, generation: ?string, refresh: ?bool, offline: ?bool) -> (result: ShowPackageResult)
 
 error IncompatibleProtocol (message: string)
 error Unauthorized (message: string)

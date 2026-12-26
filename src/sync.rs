@@ -7,15 +7,19 @@ use crate::install::{
     apply_package_tarball, compute_sha256_of_file, create_unique_temp_file, remove_package,
     validate_pkg_name, write_atomic_bytes,
 };
-use crate::repo::{RepoClient, RepoSecurityPolicy, validate_branch_name};
+use crate::repo::{
+    RepoClient, RepoSecurityPolicy, compute_merkle_tree_hash, validate_branch_name,
+};
 use crate::schema::{
-    DesiredConfig, InstalledPackage, InstalledState, PinnedGenerations, RepoCheckState,
-    RepoPackage, ReposConfig, SyncStateWal, load_toml, load_toml_or_default, write_toml_atomic,
+    DesiredConfig, InstalledPackage, InstalledState, PackageManifest, PinnedGenerations,
+    RepoCheckState, RepoPackage, RepoTreeManifest, ReposConfig, SyncStateWal, load_toml,
+    load_toml_or_default, write_toml_atomic,
 };
 use crate::triggers::run_matching_triggers;
 use crate::varlink::{
-    GenerationDiffResult, GenerationInfo, GenerationListResult, OrphanReport, PackageChange,
-    PendingChanges, PinResult, ProgressEvent, PruneResult, RepoStatusInfo, RollbackResult,
+    GenerationDiffResult, GenerationInfo, GenerationListResult, ListPackagesResult, ListedPackage,
+    OrphanReport, PackageChange, PendingChanges, PinResult, ProgressEvent, PruneResult,
+    RepoStatusInfo, RollbackResult, SearchPackageHit, SearchPackagesResult, ShowPackageResult,
     StatusResult, SyncResult,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -54,6 +58,97 @@ impl SyncPaths {
             lock_file: PathBuf::from("/run/straylight/sync.lock"),
         }
     }
+
+    pub fn trees_cache_dir(&self) -> PathBuf {
+        self.cache_dir
+            .parent()
+            .unwrap_or(&self.cache_dir)
+            .join("trees")
+    }
+
+    pub fn db_dir(&self) -> PathBuf {
+        self.state_toml
+            .parent()
+            .unwrap_or_else(|| Path::new("/usr/lib/freeside"))
+            .join("db")
+    }
+
+    pub fn root_dir(&self) -> PathBuf {
+        let mut p = self.state_toml.as_path();
+        for expected in ["state.toml", "freeside", "lib", "usr"] {
+            if p.file_name().and_then(|n| n.to_str()) == Some(expected) {
+                if let Some(parent) = p.parent() {
+                    p = parent;
+                } else {
+                    return PathBuf::from("/");
+                }
+            } else {
+                return PathBuf::from("/");
+            }
+        }
+        if p.as_os_str().is_empty() {
+            PathBuf::from("/")
+        } else {
+            p.to_path_buf()
+        }
+    }
+}
+
+type ResolvedQueryTree = (Option<RepoTreeManifest>, Option<String>, Option<String>);
+
+const TREE_CACHE_TTL_SECS: u64 = 900;
+
+fn read_pkg_manifest_from_db(db_dir: &Path, pkg_name: &str) -> Option<PackageManifest> {
+    let p = db_dir.join(format!("{}.manifest", pkg_name));
+    if !p.is_file() {
+        return None;
+    }
+    load_toml(&p).ok()
+}
+
+fn read_all_manifests_from_db(db_dir: &Path) -> BTreeMap<String, PackageManifest> {
+    let mut out = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(db_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some(pkg) = fname.strip_suffix(".manifest")
+            && let Ok(parsed) = load_toml::<PackageManifest>(&p)
+        {
+            out.insert(pkg.to_string(), parsed);
+        }
+    }
+    out
+}
+
+fn read_pkg_files_from_root(root_dir: &Path, pkg_name: &str) -> Option<(Vec<String>, u64)> {
+    let files_path = root_dir
+        .join("usr/lib/freeside/db")
+        .join(format!("{}.files", pkg_name));
+    let raw = fs::read_to_string(&files_path).ok()?;
+    let mut files = Vec::new();
+    let mut total_size = 0u64;
+    for line in raw.lines() {
+        let rel = line.trim();
+        if rel.is_empty() {
+            continue;
+        }
+        let full = root_dir.join(rel.trim_start_matches('/'));
+        if let Ok(meta) = fs::symlink_metadata(&full)
+            && meta.file_type().is_file()
+        {
+            total_size = total_size.saturating_add(meta.len());
+        }
+        files.push(rel.to_string());
+    }
+    Some((files, total_size))
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +172,26 @@ pub trait SystemBackend {
         self.active_subvolume()
     }
     fn read_generation_state(&self, _gen_name: &str) -> Result<Option<InstalledState>, String> {
+        Ok(None)
+    }
+    fn read_generation_pkg_manifest(
+        &self,
+        _gen_name: &str,
+        _pkg_name: &str,
+    ) -> Result<Option<PackageManifest>, String> {
+        Ok(None)
+    }
+    fn read_generation_all_manifests(
+        &self,
+        _gen_name: &str,
+    ) -> Result<BTreeMap<String, PackageManifest>, String> {
+        Ok(BTreeMap::new())
+    }
+    fn read_generation_pkg_files(
+        &self,
+        _gen_name: &str,
+        _pkg_name: &str,
+    ) -> Result<Option<(Vec<String>, u64)>, String> {
         Ok(None)
     }
     fn list_generations(&self) -> Result<Vec<String>, String>;
@@ -165,6 +280,38 @@ impl SystemBackend for LiveBtrfsBackend {
             return Ok(None);
         }
         load_toml(&state_path).map(Some)
+    }
+
+    fn read_generation_pkg_manifest(
+        &self,
+        gen_name: &str,
+        pkg_name: &str,
+    ) -> Result<Option<PackageManifest>, String> {
+        let (device, _) = Self::mount_info()?;
+        let guard = BtrfsPoolGuard::mount(&device, &self.pool_mount_path)?;
+        let db_dir = guard.path().join(gen_name).join("usr/lib/freeside/db");
+        Ok(read_pkg_manifest_from_db(&db_dir, pkg_name))
+    }
+
+    fn read_generation_all_manifests(
+        &self,
+        gen_name: &str,
+    ) -> Result<BTreeMap<String, PackageManifest>, String> {
+        let (device, _) = Self::mount_info()?;
+        let guard = BtrfsPoolGuard::mount(&device, &self.pool_mount_path)?;
+        let db_dir = guard.path().join(gen_name).join("usr/lib/freeside/db");
+        Ok(read_all_manifests_from_db(&db_dir))
+    }
+
+    fn read_generation_pkg_files(
+        &self,
+        gen_name: &str,
+        pkg_name: &str,
+    ) -> Result<Option<(Vec<String>, u64)>, String> {
+        let (device, _) = Self::mount_info()?;
+        let guard = BtrfsPoolGuard::mount(&device, &self.pool_mount_path)?;
+        let gen_root = guard.path().join(gen_name);
+        Ok(read_pkg_files_from_root(&gen_root, pkg_name))
     }
 
     fn list_generations(&self) -> Result<Vec<String>, String> {
@@ -1233,6 +1380,239 @@ impl<B: SystemBackend> SyncEngine<B> {
             .collect()
     }
 
+    fn list_prunable_cache_trees(&self, gens: &[PoolGenerationMeta]) -> Vec<(PathBuf, u64)> {
+        let trees_dir = self.paths.trees_cache_dir();
+        let Ok(entries) = fs::read_dir(&trees_dir) else {
+            return Vec::new();
+        };
+        let mut protected_hashes: HashSet<String> = HashSet::new();
+        for g in gens {
+            if let Some(st) = &g.state
+                && !st.tree.is_empty()
+            {
+                protected_hashes.insert(st.tree.clone());
+            }
+        }
+        let repo_state: RepoCheckState =
+            load_toml_or_default(&self.paths.repo_state_toml).unwrap_or_default();
+        if let Some(remote_tree) = repo_state.last_remote_tree
+            && !remote_tree.is_empty()
+        {
+            protected_hashes.insert(remote_tree);
+        }
+
+        let mut prunable = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Some(hash) = fname.strip_suffix(".toml")
+                && !protected_hashes.contains(hash)
+                && let Ok(meta) = entry.metadata()
+            {
+                prunable.push((p, meta.len()));
+            }
+        }
+        prunable.sort_by(|a, b| a.0.cmp(&b.0));
+        prunable
+    }
+
+    fn load_cached_tree(&self, tree_hash: &str) -> Option<RepoTreeManifest> {
+        if validate_tree_hash(tree_hash).is_err() {
+            return None;
+        }
+        let path = self
+            .paths
+            .trees_cache_dir()
+            .join(format!("{}.toml", tree_hash));
+        if !path.is_file() {
+            return None;
+        }
+        let manifest: RepoTreeManifest = load_toml(&path).ok()?;
+        if manifest.tree != tree_hash {
+            return None;
+        }
+        if compute_merkle_tree_hash(&manifest) != tree_hash {
+            return None;
+        }
+        Some(manifest)
+    }
+
+    fn save_cached_tree(&self, tree_hash: &str, manifest: &RepoTreeManifest) {
+        if validate_tree_hash(tree_hash).is_err() {
+            return;
+        }
+        let path = self
+            .paths
+            .trees_cache_dir()
+            .join(format!("{}.toml", tree_hash));
+        let _ = write_toml_atomic(&path, manifest);
+    }
+
+    fn resolve_tree_for_query(
+        &self,
+        desired: &DesiredConfig,
+        installed: &InstalledState,
+        refresh: bool,
+        offline: bool,
+    ) -> Result<ResolvedQueryTree, StraylightError> {
+        let pinned_tree = desired
+            .system
+            .tree
+            .clone()
+            .filter(|t| !t.trim().is_empty() && t != "latest");
+
+        let fallback_cached = |preferred_tree: Option<&str>| -> Option<RepoTreeManifest> {
+            if let Some(t) = preferred_tree
+                && let Some(m) = self.load_cached_tree(t)
+            {
+                return Some(m);
+            }
+            let rs: RepoCheckState =
+                load_toml_or_default(&self.paths.repo_state_toml).unwrap_or_default();
+            if let Some(rt) = rs.last_remote_tree.as_deref()
+                && let Some(m) = self.load_cached_tree(rt)
+            {
+                return Some(m);
+            }
+            if !installed.tree.is_empty()
+                && let Some(m) = self.load_cached_tree(&installed.tree)
+            {
+                return Some(m);
+            }
+            None
+        };
+
+        let repo_res = self.resolve_repo(desired);
+        let (repo_url, target_branch, repo_policy) = match repo_res {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(m) = fallback_cached(pinned_tree.as_deref()) {
+                    return Ok((
+                        Some(m),
+                        non_empty_opt(&installed.branch),
+                        Some(format!("Using cached tree ({})", e.message())),
+                    ));
+                }
+                if offline {
+                    return Ok((None, non_empty_opt(&installed.branch), None));
+                }
+                return Err(e);
+            }
+        };
+
+        if let Some(pin) = pinned_tree.as_deref() {
+            validate_tree_hash(pin)?;
+            if !refresh && let Some(m) = self.load_cached_tree(pin) {
+                return Ok((Some(m), Some(target_branch), None));
+            }
+            if offline {
+                return Ok((None, Some(target_branch), None));
+            }
+            let client = RepoClient::new(&repo_url, repo_policy)?;
+            match client.fetch_tree(pin, None) {
+                Ok(m) => {
+                    self.save_cached_tree(pin, &m);
+                    return Ok((Some(m), Some(target_branch), None));
+                }
+                Err(e) => {
+                    if let Some(m) = fallback_cached(Some(pin)) {
+                        return Ok((
+                            Some(m),
+                            Some(target_branch),
+                            Some(format!("Using cached tree (repo unreachable: {})", e.message())),
+                        ));
+                    }
+                    return Err(e);
+                }
+            }
+        }
+
+        let repo_state: RepoCheckState =
+            load_toml_or_default(&self.paths.repo_state_toml).unwrap_or_default();
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let cache_fresh = !refresh
+            && repo_state.last_branch.as_deref() == Some(target_branch.as_str())
+            && repo_state
+                .last_checked_at
+                .as_deref()
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some_and(|ts| now_secs.saturating_sub(ts) < TREE_CACHE_TTL_SECS);
+
+        if (cache_fresh || offline)
+            && let Some(rt) = repo_state.last_remote_tree.as_deref()
+            && let Some(m) = self.load_cached_tree(rt)
+        {
+            return Ok((Some(m), Some(target_branch), None));
+        }
+
+        if offline {
+            if !installed.tree.is_empty()
+                && let Some(m) = self.load_cached_tree(&installed.tree)
+            {
+                return Ok((Some(m), Some(target_branch), None));
+            }
+            return Ok((None, Some(target_branch), None));
+        }
+
+        let client = RepoClient::new(&repo_url, repo_policy)?;
+        let head = match client.fetch_head(&target_branch) {
+            Ok(h) => h,
+            Err(e) => {
+                if let Some(m) = fallback_cached(None) {
+                    return Ok((
+                        Some(m),
+                        Some(target_branch),
+                        Some(format!("Using cached tree (repo unreachable: {})", e.message())),
+                    ));
+                }
+                return Err(e);
+            }
+        };
+        validate_tree_hash(&head.latest_tree)?;
+
+        if !refresh && let Some(m) = self.load_cached_tree(&head.latest_tree) {
+            self.record_repo_check_success(
+                &repo_url,
+                &target_branch,
+                Some(&head.latest_tree),
+                non_empty_opt(&head.updated_at).as_deref(),
+            );
+            return Ok((Some(m), Some(target_branch), None));
+        }
+
+        let expected_sha = non_empty_opt(&head.tree_sha256);
+        match client.fetch_tree(&head.latest_tree, expected_sha.as_deref()) {
+            Ok(m) => {
+                self.save_cached_tree(&head.latest_tree, &m);
+                self.record_repo_check_success(
+                    &repo_url,
+                    &target_branch,
+                    Some(&head.latest_tree),
+                    non_empty_opt(&head.updated_at).as_deref(),
+                );
+                Ok((Some(m), Some(target_branch), None))
+            }
+            Err(e) => {
+                if let Some(m) = fallback_cached(None) {
+                    return Ok((
+                        Some(m),
+                        Some(target_branch),
+                        Some(format!("Using cached tree (repo unreachable: {})", e.message())),
+                    ));
+                }
+                Err(e)
+            }
+        }
+    }
+
     fn detect_orphans(&self, gen_set: &HashSet<String>, has_staging: bool) -> OrphanReport {
         let entries = scan_boot_entries(&self.paths.boot_entries_dir);
         let mut orphan_boot_entries = Vec::new();
@@ -1446,6 +1826,448 @@ impl<B: SystemBackend> SyncEngine<B> {
             added,
             updated,
             removed,
+        })
+    }
+
+    fn classify_origin(
+        pkg: &str,
+        installed: &InstalledState,
+        tree_opt: Option<&RepoTreeManifest>,
+    ) -> String {
+        if installed.local_overrides.contains_key(pkg) {
+            return "local".to_string();
+        }
+        if installed.desired_apps.iter().any(|a| a == pkg) {
+            return "app".to_string();
+        }
+        if let Some(tree) = tree_opt
+            && let Some(pdef) = tree.profiles.get(&installed.profile)
+        {
+            if pdef.packages.iter().any(|p| p == pkg) {
+                return "profile".to_string();
+            }
+            return "dep".to_string();
+        }
+        "profile".to_string()
+    }
+
+    fn resolve_target_gen_state(
+        &self,
+        generation: Option<&str>,
+    ) -> Result<(String, bool, InstalledState), StraylightError> {
+        let active = self
+            .backend
+            .active_subvolume()
+            .map_err(StraylightError::TransactionFailed)?;
+        match generation {
+            None => {
+                let st: InstalledState = load_toml_or_default(&self.paths.state_toml)
+                    .map_err(StraylightError::TransactionFailed)?;
+                Ok((active, true, st))
+            }
+            Some(sel) => {
+                let gens = self
+                    .backend
+                    .list_generations()
+                    .map_err(StraylightError::TransactionFailed)?;
+                let gen_name = resolve_generation_selector(&gens, sel)?;
+                let is_running = gen_name == active;
+                let st = if is_running {
+                    load_toml_or_default(&self.paths.state_toml)
+                        .map_err(StraylightError::TransactionFailed)?
+                } else {
+                    self.backend
+                        .read_generation_state(&gen_name)
+                        .map_err(StraylightError::TransactionFailed)?
+                        .unwrap_or_default()
+                };
+                Ok((gen_name, is_running, st))
+            }
+        }
+    }
+
+    pub fn search_packages(
+        &self,
+        queries: &[String],
+        group: Option<&str>,
+        refresh: bool,
+        offline: bool,
+    ) -> Result<SearchPackagesResult, StraylightError> {
+        let desired: DesiredConfig = load_toml_or_default(&self.paths.packages_toml)
+            .map_err(StraylightError::TransactionFailed)?;
+        let installed: InstalledState = load_toml_or_default(&self.paths.state_toml)
+            .map_err(StraylightError::TransactionFailed)?;
+        let (tree_opt, branch_opt, warning) =
+            self.resolve_tree_for_query(&desired, &installed, refresh, offline)?;
+        let tree = tree_opt.ok_or_else(|| {
+            StraylightError::InvalidInput(
+                "No cached repository tree available (run without --offline or run 'straylight sync')".to_string(),
+            )
+        })?;
+
+        let norm_queries: Vec<String> = queries
+            .iter()
+            .map(|q| q.trim().to_ascii_lowercase())
+            .filter(|q| !q.is_empty())
+            .collect();
+        let group_filter = group
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            .map(|g| g.to_ascii_lowercase());
+
+        let mut ranked: Vec<(u8, SearchPackageHit)> = Vec::new();
+        for (name, rpkg) in &tree.packages {
+            if let Some(gf) = &group_filter
+                && rpkg
+                    .group
+                    .as_deref()
+                    .map(|g| g.to_ascii_lowercase())
+                    .as_deref()
+                    != Some(gf.as_str())
+            {
+                continue;
+            }
+            let name_lc = name.to_ascii_lowercase();
+            let desc_lc = rpkg
+                .description
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let grp_lc = rpkg.group.as_deref().unwrap_or("").to_ascii_lowercase();
+
+            if !norm_queries
+                .iter()
+                .all(|q| name_lc.contains(q) || desc_lc.contains(q) || grp_lc.contains(q))
+            {
+                continue;
+            }
+
+            let rank = if norm_queries.len() == 1 && name_lc == norm_queries[0] {
+                0
+            } else if norm_queries.iter().any(|q| name_lc.starts_with(q)) {
+                1
+            } else if norm_queries.iter().any(|q| name_lc.contains(q)) {
+                2
+            } else {
+                3
+            };
+
+            let inst = installed.packages.get(name);
+            let is_local = installed.local_overrides.contains_key(name)
+                || desired.packages.local.contains_key(name);
+            let pending_add =
+                desired.packages.apps.iter().any(|a| a == name) && inst.is_none();
+            let pending_remove = inst.is_some()
+                && installed.desired_apps.iter().any(|a| a == name)
+                && !desired.packages.apps.iter().any(|a| a == name)
+                && !desired.packages.local.contains_key(name);
+            let update_available = inst
+                .is_some_and(|i| !is_local && i.sha256 != rpkg.sha256);
+
+            ranked.push((
+                rank,
+                SearchPackageHit {
+                    name: name.clone(),
+                    version: rpkg.version.clone(),
+                    description: rpkg.description.clone(),
+                    group: rpkg.group.clone(),
+                    installed_version: inst.map(|i| i.version.clone()),
+                    installed_sha256: inst.map(|i| i.sha256.clone()),
+                    repo_sha256: rpkg.sha256.clone(),
+                    is_local,
+                    pending_add,
+                    pending_remove,
+                    update_available,
+                },
+            ));
+        }
+
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        let results = ranked.into_iter().map(|(_, hit)| hit).collect();
+
+        Ok(SearchPackagesResult {
+            branch: branch_opt,
+            tree: non_empty_opt(&tree.tree),
+            warning,
+            results,
+        })
+    }
+
+    pub fn list_packages(
+        &self,
+        explicit: bool,
+        local: bool,
+        upgradable: bool,
+        generation: Option<&str>,
+        refresh: bool,
+        offline: bool,
+    ) -> Result<ListPackagesResult, StraylightError> {
+        let (gen_name, is_running, installed) = self.resolve_target_gen_state(generation)?;
+        let local_manifests = if is_running {
+            read_all_manifests_from_db(&self.paths.db_dir())
+        } else {
+            self.backend
+                .read_generation_all_manifests(&gen_name)
+                .map_err(StraylightError::TransactionFailed)?
+        };
+
+        let (tree_opt, branch_opt, warning) = if upgradable || refresh {
+            let desired: DesiredConfig = load_toml_or_default(&self.paths.packages_toml)
+                .map_err(StraylightError::TransactionFailed)?;
+            let (t_opt, b_opt, warn) =
+                self.resolve_tree_for_query(&desired, &installed, refresh, offline)?;
+            if upgradable && t_opt.is_none() {
+                return Err(StraylightError::InvalidInput(
+                    "No repository tree available to check upgradable packages (run without --offline or run 'straylight sync')".to_string(),
+                ));
+            }
+            (t_opt, b_opt.or_else(|| non_empty_opt(&installed.branch)), warn)
+        } else {
+            let rs: RepoCheckState =
+                load_toml_or_default(&self.paths.repo_state_toml).unwrap_or_default();
+            let cached_tree = non_empty_opt(&installed.tree)
+                .and_then(|t| self.load_cached_tree(&t))
+                .or_else(|| {
+                    rs.last_remote_tree
+                        .as_deref()
+                        .and_then(|t| self.load_cached_tree(t))
+                });
+            (cached_tree, non_empty_opt(&installed.branch), None)
+        };
+
+        let mut packages = Vec::new();
+        for (name, inst) in &installed.packages {
+            let is_local = installed.local_overrides.contains_key(name);
+            let is_app = installed.desired_apps.iter().any(|a| a == name);
+            if local && !is_local {
+                continue;
+            }
+            if explicit && !is_local && !is_app {
+                continue;
+            }
+
+            let repo_pkg = tree_opt.as_ref().and_then(|t| t.packages.get(name));
+            let is_upgradable = repo_pkg.is_some_and(|rp| !is_local && rp.sha256 != inst.sha256);
+            let is_rebuilt = repo_pkg
+                .is_some_and(|rp| is_upgradable && rp.version == inst.version);
+            if upgradable && !is_upgradable {
+                continue;
+            }
+
+            let manifest = local_manifests.get(name);
+            let group = manifest
+                .and_then(|m| m.package.group.clone())
+                .or_else(|| repo_pkg.and_then(|rp| rp.group.clone()));
+            let description = manifest
+                .and_then(|m| non_empty_opt(&m.package.description))
+                .or_else(|| repo_pkg.and_then(|rp| rp.description.clone()));
+            let origin = Self::classify_origin(name, &installed, tree_opt.as_ref());
+
+            packages.push(ListedPackage {
+                name: name.clone(),
+                version: inst.version.clone(),
+                sha256: inst.sha256.clone(),
+                origin,
+                group,
+                description,
+                available_version: repo_pkg.map(|rp| rp.version.clone()),
+                available_sha256: repo_pkg.map(|rp| rp.sha256.clone()),
+                upgradable: is_upgradable,
+                rebuilt: is_rebuilt,
+            });
+        }
+
+        Ok(ListPackagesResult {
+            generation: gen_name,
+            profile: non_empty_opt(&installed.profile),
+            branch: branch_opt,
+            tree: non_empty_opt(&installed.tree),
+            warning,
+            packages,
+        })
+    }
+
+    pub fn show_package(
+        &self,
+        name: &str,
+        include_files: bool,
+        generation: Option<&str>,
+        refresh: bool,
+        offline: bool,
+    ) -> Result<ShowPackageResult, StraylightError> {
+        validate_pkg_name(name).map_err(StraylightError::InvalidInput)?;
+        let (gen_name, is_running, installed) = self.resolve_target_gen_state(generation)?;
+        let desired: DesiredConfig = load_toml_or_default(&self.paths.packages_toml)
+            .map_err(StraylightError::TransactionFailed)?;
+
+        let inst_pkg = installed.packages.get(name);
+        let (tree_opt, branch_opt, mut warning) =
+            match self.resolve_tree_for_query(&desired, &installed, refresh, offline) {
+                Ok(v) => v,
+                Err(e) => {
+                    if inst_pkg.is_some() {
+                        (
+                            None,
+                            non_empty_opt(&installed.branch),
+                            Some(format!(
+                                "Showing installed metadata only (repo unreachable: {})",
+                                e.message()
+                            )),
+                        )
+                    } else {
+                        return Err(e);
+                    }
+                }
+            };
+
+        let repo_pkg = tree_opt.as_ref().and_then(|t| t.packages.get(name));
+        if inst_pkg.is_none() && repo_pkg.is_none() {
+            return Err(StraylightError::InvalidInput(format!(
+                "Package '{}' not found (not installed and not in repository tree)",
+                name
+            )));
+        }
+
+        let local_manifest = if inst_pkg.is_some() {
+            if is_running {
+                read_pkg_manifest_from_db(&self.paths.db_dir(), name)
+            } else {
+                self.backend
+                    .read_generation_pkg_manifest(&gen_name, name)
+                    .map_err(StraylightError::TransactionFailed)?
+            }
+        } else {
+            None
+        };
+
+        let all_installed_manifests = if inst_pkg.is_some() {
+            if is_running {
+                read_all_manifests_from_db(&self.paths.db_dir())
+            } else {
+                self.backend
+                    .read_generation_all_manifests(&gen_name)
+                    .map_err(StraylightError::TransactionFailed)?
+            }
+        } else {
+            BTreeMap::new()
+        };
+
+        let mut required_by_set: BTreeSet<String> = BTreeSet::new();
+        for (other, m) in &all_installed_manifests {
+            if other != name && m.package.dependencies.iter().any(|d| d == name) {
+                required_by_set.insert(other.clone());
+            }
+        }
+        if let Some(tree) = &tree_opt {
+            for (other, rp) in &tree.packages {
+                if other != name && rp.dependencies.iter().any(|d| d == name) {
+                    required_by_set.insert(other.clone());
+                }
+            }
+        }
+
+        let mut profiles: Vec<String> = Vec::new();
+        if let Some(tree) = &tree_opt {
+            for (pname, pdef) in &tree.profiles {
+                if pdef.packages.iter().any(|p| p == name) {
+                    profiles.push(pname.clone());
+                }
+            }
+        }
+
+        let is_local = installed.local_overrides.contains_key(name);
+        let update_available = match (inst_pkg, repo_pkg) {
+            (Some(i), Some(r)) => !is_local && i.sha256 != r.sha256,
+            _ => false,
+        };
+        let rebuilt = match (inst_pkg, repo_pkg) {
+            (Some(i), Some(r)) => update_available && i.version == r.version,
+            _ => false,
+        };
+
+        let (pending_add, pending_remove) = if is_running {
+            let padd = desired.packages.apps.iter().any(|a| a == name) && inst_pkg.is_none();
+            let prem = inst_pkg.is_some()
+                && installed.desired_apps.iter().any(|a| a == name)
+                && !desired.packages.apps.iter().any(|a| a == name)
+                && !desired.packages.local.contains_key(name);
+            (padd, prem)
+        } else {
+            (false, false)
+        };
+
+        let description = local_manifest
+            .as_ref()
+            .and_then(|m| non_empty_opt(&m.package.description))
+            .or_else(|| repo_pkg.and_then(|r| r.description.clone()));
+        let group = local_manifest
+            .as_ref()
+            .and_then(|m| m.package.group.clone())
+            .or_else(|| repo_pkg.and_then(|r| r.group.clone()));
+        let dependencies = local_manifest
+            .as_ref()
+            .map(|m| m.package.dependencies.clone())
+            .filter(|d| !d.is_empty())
+            .or_else(|| repo_pkg.map(|r| r.dependencies.clone()))
+            .unwrap_or_default();
+
+        let (file_count, installed_size, files) = if inst_pkg.is_some() {
+            let files_res = if is_running {
+                read_pkg_files_from_root(&self.paths.root_dir(), name)
+            } else {
+                self.backend
+                    .read_generation_pkg_files(&gen_name, name)
+                    .map_err(StraylightError::TransactionFailed)?
+            };
+            match files_res {
+                Some((list, sz)) => {
+                    let count = list.len() as u64;
+                    let out_files = if include_files { list } else { Vec::new() };
+                    (Some(count), Some(sz), out_files)
+                }
+                None => (None, None, Vec::new()),
+            }
+        } else {
+            (None, None, Vec::new())
+        };
+
+        let cached = repo_pkg.is_some_and(|rp| is_tarball_cached(&self.paths.cache_dir, rp));
+        if offline && tree_opt.is_none() && warning.is_none() {
+            warning = Some("Offline mode: no cached repository tree available".to_string());
+        }
+
+        Ok(ShowPackageResult {
+            name: name.to_string(),
+            installed: inst_pkg.is_some(),
+            available: repo_pkg.is_some(),
+            installed_version: inst_pkg.map(|i| i.version.clone()),
+            available_version: repo_pkg.map(|r| r.version.clone()),
+            installed_sha256: inst_pkg.map(|i| i.sha256.clone()),
+            available_sha256: repo_pkg.map(|r| r.sha256.clone()),
+            update_available,
+            rebuilt,
+            origin: inst_pkg.map(|_| Self::classify_origin(name, &installed, tree_opt.as_ref())),
+            pending_add,
+            pending_remove,
+            description,
+            group,
+            dependencies,
+            required_by: required_by_set.into_iter().collect(),
+            profiles,
+            download_size: repo_pkg.and_then(|r| r.size),
+            installed_size,
+            cached,
+            src_commit: repo_pkg.and_then(|r| r.src_commit.clone()),
+            recipe_sha256: repo_pkg.and_then(|r| r.recipe_sha256.clone()),
+            generation: inst_pkg.map(|_| gen_name),
+            branch: branch_opt.or_else(|| non_empty_opt(&installed.branch)),
+            tree: tree_opt
+                .as_ref()
+                .and_then(|t| non_empty_opt(&t.tree))
+                .or_else(|| non_empty_opt(&installed.tree)),
+            file_count,
+            files,
+            warning,
         })
     }
 
@@ -1768,6 +2590,16 @@ impl<B: SystemBackend> SyncEngine<B> {
                     cache_freed_bytes += sz;
                     removed_cache_files += 1;
                 }
+                let remaining_gens: Vec<PoolGenerationMeta> = pool
+                    .generations
+                    .iter()
+                    .filter(|g| !to_remove.contains(&g.name))
+                    .cloned()
+                    .collect();
+                for (_, sz) in self.list_prunable_cache_trees(&remaining_gens) {
+                    cache_freed_bytes += sz;
+                    removed_cache_files += 1;
+                }
             }
             let freed_bytes = generations_freed_bytes + boot_freed_bytes + cache_freed_bytes;
             return Ok(PruneResult {
@@ -1860,6 +2692,17 @@ impl<B: SystemBackend> SyncEngine<B> {
 
         if clean_cache {
             for (path, sz) in self.list_prunable_cache_tarballs() {
+                if fs::remove_file(&path).is_ok() {
+                    cache_freed_bytes += sz;
+                    removed_cache_files += 1;
+                }
+            }
+            let remaining_pool = self
+                .backend
+                .inspect_pool()
+                .map(|p| p.generations)
+                .unwrap_or_default();
+            for (path, sz) in self.list_prunable_cache_trees(&remaining_pool) {
                 if fs::remove_file(&path).is_ok() {
                     cache_freed_bytes += sz;
                     removed_cache_files += 1;
@@ -2035,8 +2878,16 @@ impl<B: SystemBackend> SyncEngine<B> {
             let tree_manifest =
                 match client.fetch_tree(&target_tree_hash, expected_tree_sha256.as_deref()) {
                     Ok(m) => {
-                        if !dry_run && is_pinned {
-                            self.record_repo_check_success(&repo_url, &target_branch, None, None);
+                        if !dry_run {
+                            self.save_cached_tree(&target_tree_hash, &m);
+                            if is_pinned {
+                                self.record_repo_check_success(
+                                    &repo_url,
+                                    &target_branch,
+                                    None,
+                                    None,
+                                );
+                            }
                         }
                         m
                     }
@@ -2092,8 +2943,11 @@ impl<B: SystemBackend> SyncEngine<B> {
         let tree_manifest =
             match client.fetch_tree(&target_tree_hash, expected_tree_sha256.as_deref()) {
                 Ok(m) => {
-                    if !dry_run && is_pinned {
-                        self.record_repo_check_success(&repo_url, &target_branch, None, None);
+                    if !dry_run {
+                        self.save_cached_tree(&target_tree_hash, &m);
+                        if is_pinned {
+                            self.record_repo_check_success(&repo_url, &target_branch, None, None);
+                        }
                     }
                     m
                 }
@@ -2674,6 +3528,32 @@ mod tests {
             load_toml(&p).map(Some)
         }
 
+        fn read_generation_pkg_manifest(
+            &self,
+            gen_name: &str,
+            pkg_name: &str,
+        ) -> Result<Option<PackageManifest>, String> {
+            let db_dir = self.pool_dir.join(gen_name).join("usr/lib/freeside/db");
+            Ok(read_pkg_manifest_from_db(&db_dir, pkg_name))
+        }
+
+        fn read_generation_all_manifests(
+            &self,
+            gen_name: &str,
+        ) -> Result<BTreeMap<String, PackageManifest>, String> {
+            let db_dir = self.pool_dir.join(gen_name).join("usr/lib/freeside/db");
+            Ok(read_all_manifests_from_db(&db_dir))
+        }
+
+        fn read_generation_pkg_files(
+            &self,
+            gen_name: &str,
+            pkg_name: &str,
+        ) -> Result<Option<(Vec<String>, u64)>, String> {
+            let gen_root = self.pool_dir.join(gen_name);
+            Ok(read_pkg_files_from_root(&gen_root, pkg_name))
+        }
+
         fn list_generations(&self) -> Result<Vec<String>, String> {
             Ok(self.generations.clone())
         }
@@ -2955,9 +3835,7 @@ mod tests {
                 tarball: Some(core_rel.clone()),
                 sha256: core_v2_sha.clone(),
                 size: Some(core_v2_tb.len() as u64),
-                caidx: None,
-                src_commit: None,
-                recipe_sha256: None,
+                ..Default::default()
             },
         );
         pkgs_map.insert(
@@ -2967,9 +3845,7 @@ mod tests {
                 tarball: Some(new_rel.clone()),
                 sha256: new_sha.clone(),
                 size: Some(new_tb.len() as u64),
-                caidx: None,
-                src_commit: None,
-                recipe_sha256: None,
+                ..Default::default()
             },
         );
         let mut tree_manifest_obj = RepoTreeManifest {
@@ -3270,9 +4146,7 @@ mod tests {
                 tarball: Some("objects/tgz/abcd.tar.gz".to_string()),
                 sha256: "abcd".to_string(),
                 size: Some(4),
-                caidx: None,
-                src_commit: None,
-                recipe_sha256: None,
+                ..Default::default()
             },
         );
         let mut tree_manifest_obj = RepoTreeManifest {
@@ -3416,9 +4290,7 @@ mod tests {
                 tarball: Some(up_rel.clone()),
                 sha256: upstream_sha,
                 size: Some(upstream_tb.len() as u64),
-                caidx: None,
-                src_commit: None,
-                recipe_sha256: None,
+                ..Default::default()
             },
         );
         let mut tree_obj = RepoTreeManifest {
@@ -3590,9 +4462,7 @@ mod tests {
                     tarball: Some(format!("objects/tgz/{}.tar.gz", sha)),
                     sha256: sha.to_string(),
                     size: Some(sz as u64),
-                    caidx: None,
-                    src_commit: None,
-                    recipe_sha256: None,
+                    ..Default::default()
                 },
             );
             let mut t = RepoTreeManifest {
@@ -4056,9 +4926,7 @@ mod tests {
                 tarball: Some(format!("objects/tgz/{}.tar.gz", sha_core)),
                 sha256: sha_core.clone(),
                 size: Some(tb_core.len() as u64),
-                caidx: None,
-                src_commit: None,
-                recipe_sha256: None,
+                ..Default::default()
             },
         );
         pkgs_map.insert(
@@ -4068,9 +4936,7 @@ mod tests {
                 tarball: Some(format!("objects/tgz/{}.tar.gz", sha_kitty)),
                 sha256: sha_kitty.clone(),
                 size: Some(tb_kitty.len() as u64),
-                caidx: None,
-                src_commit: None,
-                recipe_sha256: None,
+                ..Default::default()
             },
         );
         let mut tree = RepoTreeManifest {
@@ -4452,5 +5318,229 @@ mod tests {
         assert_eq!(rb.generation, "@rootfs_1_deadbeef");
         assert_eq!(rb.previous_default, "@rootfs_2_cafebabe");
         assert!(rb.reboot_required);
+    }
+
+    #[test]
+    fn test_search_list_show_and_tree_cache_pipeline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let pool_dir = dir.join("pool");
+        let backend = MockBackend::new(pool_dir.clone(), "@rootfs_gen0");
+
+        let paths = SyncPaths {
+            packages_toml: dir.join("etc/freeside/packages.toml"),
+            repos_toml: dir.join("etc/freeside/repos.toml"),
+            state_toml: pool_dir.join("@rootfs_gen0/usr/lib/freeside/state.toml"),
+            cache_dir: dir.join("var/cache/straylight/packages"),
+            sync_state_wal: dir.join("var/lib/freeside/sync-state.toml"),
+            repo_state_toml: dir.join("var/lib/freeside/repo-state.toml"),
+            pinned_gens_toml: dir.join("var/lib/freeside/pinned-generations.toml"),
+            boot_uki_dir: dir.join("boot/EFI/freeside"),
+            boot_entries_dir: dir.join("boot/loader/entries"),
+            lock_file: dir.join("run/straylight/sync.lock"),
+        };
+
+        // Seed gen0 with corepkg (profile) and appkg (app) + db files & manifests
+        let gen0_root = pool_dir.join("@rootfs_gen0");
+        let db0 = gen0_root.join("usr/lib/freeside/db");
+        fs::create_dir_all(gen0_root.join("usr/bin")).unwrap();
+        fs::create_dir_all(&db0).unwrap();
+        fs::write(gen0_root.join("usr/bin/corepkg"), b"core-bin").unwrap();
+        fs::write(db0.join("corepkg.files"), "usr/bin/corepkg\n").unwrap();
+        fs::write(
+            db0.join("corepkg.manifest"),
+            "[package]\nname = \"corepkg\"\nversion = \"1.0.0\"\ndescription = \"Core runtime\"\ngroup = \"base\"\ndependencies = []\n",
+        )
+        .unwrap();
+        fs::write(gen0_root.join("usr/bin/appkg"), b"app-bin-1234").unwrap();
+        fs::write(db0.join("appkg.files"), "usr/bin/appkg\n").unwrap();
+        fs::write(
+            db0.join("appkg.manifest"),
+            "[package]\nname = \"appkg\"\nversion = \"1.0.0\"\ndescription = \"User terminal app\"\ngroup = \"apps\"\ndependencies = [\"corepkg\"]\n",
+        )
+        .unwrap();
+
+        let mut gen0_pkgs = BTreeMap::new();
+        gen0_pkgs.insert(
+            "corepkg".to_string(),
+            InstalledPackage {
+                version: "1.0.0".to_string(),
+                sha256: "sha_core_v1".to_string(),
+            },
+        );
+        gen0_pkgs.insert(
+            "appkg".to_string(),
+            InstalledPackage {
+                version: "1.0.0".to_string(),
+                sha256: "sha_app_v1".to_string(),
+            },
+        );
+        write_toml_atomic(
+            &paths.state_toml,
+            &InstalledState {
+                branch: "main".to_string(),
+                tree: String::new(),
+                profile: "core".to_string(),
+                synced_at: "1700000000".to_string(),
+                desired_apps: vec!["appkg".to_string()],
+                local_overrides: BTreeMap::new(),
+                packages: gen0_pkgs,
+            },
+        )
+        .unwrap();
+
+        // Build remote tree with corepkg (same), appkg (upgraded 2.0.0), and searchpkg (available)
+        let mut profiles_map = BTreeMap::new();
+        profiles_map.insert(
+            "core".to_string(),
+            crate::schema::ProfileDef {
+                packages: vec!["corepkg".to_string()],
+            },
+        );
+        let mut pkgs_map = BTreeMap::new();
+        pkgs_map.insert(
+            "corepkg".to_string(),
+            RepoPackage {
+                version: "1.0.0".to_string(),
+                tarball: Some("objects/tgz/sha_core_v1.tar.gz".to_string()),
+                sha256: "sha_core_v1".to_string(),
+                size: Some(1024),
+                description: Some("Core runtime".to_string()),
+                group: Some("base".to_string()),
+                dependencies: vec![],
+                ..Default::default()
+            },
+        );
+        pkgs_map.insert(
+            "appkg".to_string(),
+            RepoPackage {
+                version: "2.0.0".to_string(),
+                tarball: Some("objects/tgz/sha_app_v2.tar.gz".to_string()),
+                sha256: "sha_app_v2".to_string(),
+                size: Some(2048),
+                description: Some("User terminal app".to_string()),
+                group: Some("apps".to_string()),
+                dependencies: vec!["corepkg".to_string()],
+                ..Default::default()
+            },
+        );
+        pkgs_map.insert(
+            "ripgrep".to_string(),
+            RepoPackage {
+                version: "14.1.1".to_string(),
+                tarball: Some("objects/tgz/sha_rg.tar.gz".to_string()),
+                sha256: "sha_rg".to_string(),
+                size: Some(4096),
+                description: Some("Fast line-oriented search tool".to_string()),
+                group: Some("tools".to_string()),
+                dependencies: vec!["corepkg".to_string()],
+                ..Default::default()
+            },
+        );
+        let mut tree = RepoTreeManifest {
+            tree: String::new(),
+            profiles: profiles_map,
+            packages: pkgs_map,
+        };
+        let tree_hash = compute_merkle_tree_hash(&tree);
+        tree.tree = tree_hash.clone();
+        let tree_toml = toml::to_string_pretty(&tree).unwrap();
+        let tree_sha = format!("{:x}", Sha256::digest(tree_toml.as_bytes()));
+        let head_toml = format!(
+            "branch = \"main\"\nupdated_at = \"2026-12-25T00:00:00Z\"\nlatest_tree = \"{}\"\ntree_sha256 = \"{}\"\n",
+            tree_hash, tree_sha
+        );
+
+        let mut routes = HashMap::new();
+        routes.insert("/branches/main/head.toml".to_string(), head_toml.into_bytes());
+        routes.insert(format!("/trees/{}.toml", tree_hash), tree_toml.into_bytes());
+        let (repo_url, stop, handle) = spawn_mock_http(routes);
+
+        write_toml_atomic(
+            &paths.packages_toml,
+            &DesiredConfig {
+                system: crate::schema::SystemConfig {
+                    profile: "core".to_string(),
+                    branch: None,
+                    tree: None,
+                    repo: Some(repo_url.clone()),
+                },
+                packages: crate::schema::DesiredPackages {
+                    apps: vec!["appkg".to_string(), "ripgrep".to_string()],
+                    local: BTreeMap::new(),
+                },
+            },
+        )
+        .unwrap();
+        fs::create_dir_all(paths.repos_toml.parent().unwrap()).unwrap();
+        fs::write(
+            &paths.repos_toml,
+            format!(
+                "[repos.default]\nbranch = \"main\"\nsrc_url = \"https://example.com/pkg.git\"\nbin_url = \"{}\"\nallow_unsigned = true\nallow_insecure_http = true\n",
+                repo_url
+            ),
+        )
+        .unwrap();
+
+        let engine = SyncEngine::new(paths.clone(), backend);
+
+        // 1. Search populates the tree cache and ranks matches
+        let search_res = engine
+            .search_packages(&["ripgrep".to_string()], None, false, false)
+            .unwrap();
+        assert_eq!(search_res.results.len(), 1);
+        assert_eq!(search_res.results[0].name, "ripgrep");
+        assert!(search_res.results[0].pending_add);
+        assert!(
+            paths
+                .trees_cache_dir()
+                .join(format!("{}.toml", tree_hash))
+                .is_file()
+        );
+
+        // Stop HTTP server — offline & TTL-cached queries must still succeed
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        let offline_search = engine
+            .search_packages(&["app".to_string()], Some("apps"), false, true)
+            .unwrap();
+        assert_eq!(offline_search.results.len(), 1);
+        assert_eq!(offline_search.results[0].name, "appkg");
+        assert!(offline_search.results[0].update_available);
+
+        // 2. List offline (all, --explicit, --upgradable)
+        let list_all = engine
+            .list_packages(false, false, false, None, false, true)
+            .unwrap();
+        assert_eq!(list_all.packages.len(), 2);
+
+        let list_explicit = engine
+            .list_packages(true, false, false, None, false, true)
+            .unwrap();
+        assert_eq!(list_explicit.packages.len(), 1);
+        assert_eq!(list_explicit.packages[0].name, "appkg");
+        assert_eq!(list_explicit.packages[0].origin, "app");
+
+        let list_upg = engine
+            .list_packages(false, false, true, None, false, true)
+            .unwrap();
+        assert_eq!(list_upg.packages.len(), 1);
+        assert_eq!(list_upg.packages[0].name, "appkg");
+        assert_eq!(
+            list_upg.packages[0].available_version.as_deref(),
+            Some("2.0.0")
+        );
+
+        // 3. Show installed package with --files and reverse dependencies
+        let show_core = engine
+            .show_package("corepkg", true, None, false, true)
+            .unwrap();
+        assert!(show_core.installed);
+        assert_eq!(show_core.origin.as_deref(), Some("profile"));
+        assert_eq!(show_core.required_by, vec!["appkg", "ripgrep"]);
+        assert_eq!(show_core.profiles, vec!["core"]);
+        assert_eq!(show_core.installed_size, Some(8));
+        assert_eq!(show_core.files, vec!["usr/bin/corepkg"]);
     }
 }

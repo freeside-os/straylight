@@ -172,7 +172,7 @@ pub struct ProfileDef {
     pub packages: Vec<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct RepoPackage {
     pub version: String,
     #[serde(default)]
@@ -186,6 +186,12 @@ pub struct RepoPackage {
     pub src_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipe_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

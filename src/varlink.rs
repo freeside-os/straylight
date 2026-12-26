@@ -11,7 +11,8 @@ use std::path::Path;
 pub const DEFAULT_SOCKET_PATH: &str = "/run/straylightd.sock";
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const INTERFACE_NAME: &str = "org.freeside.straylight";
-pub const MAX_VARLINK_FRAME_BYTES: usize = 64 * 1024;
+pub const MAX_REQUEST_FRAME_BYTES: usize = 64 * 1024;
+pub const MAX_REPLY_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 pub const INTERFACE_DESCRIPTION: &str = include_str!("../varlink/org.freeside.straylight.varlink");
 
@@ -334,6 +335,135 @@ pub struct LocalImportResult {
     pub cached_path: String,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct SearchPackageHit {
+    pub name: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_sha256: Option<String>,
+    pub repo_sha256: String,
+    #[serde(default)]
+    pub is_local: bool,
+    #[serde(default)]
+    pub pending_add: bool,
+    #[serde(default)]
+    pub pending_remove: bool,
+    #[serde(default)]
+    pub update_available: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct SearchPackagesResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    #[serde(default)]
+    pub results: Vec<SearchPackageHit>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct ListedPackage {
+    pub name: String,
+    pub version: String,
+    pub sha256: String,
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_sha256: Option<String>,
+    #[serde(default)]
+    pub upgradable: bool,
+    #[serde(default)]
+    pub rebuilt: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct ListPackagesResult {
+    pub generation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    #[serde(default)]
+    pub packages: Vec<ListedPackage>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct ShowPackageResult {
+    pub name: String,
+    #[serde(default)]
+    pub installed: bool,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_sha256: Option<String>,
+    #[serde(default)]
+    pub update_available: bool,
+    #[serde(default)]
+    pub rebuilt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub pending_add: bool,
+    #[serde(default)]
+    pub pending_remove: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub required_by: Vec<String>,
+    #[serde(default)]
+    pub profiles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_size: Option<u64>,
+    #[serde(default)]
+    pub cached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_count: Option<u64>,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
 pub fn send_fd(stream: &UnixStream, fd: BorrowedFd<'_>) -> Result<(), String> {
     let fds = [fd];
     let mut cmsg_space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
@@ -381,20 +511,23 @@ pub fn write_message<T: Serialize>(stream: &mut UnixStream, msg: &T) -> Result<(
     Ok(())
 }
 
-pub fn read_message<R: BufRead, T: DeserializeOwned>(reader: &mut R) -> Result<Option<T>, String> {
+pub fn read_message_with_limit<R: BufRead, T: DeserializeOwned>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<T>, String> {
     let mut buf = Vec::new();
     let n = reader
         .by_ref()
-        .take((MAX_VARLINK_FRAME_BYTES + 1) as u64)
+        .take((max_bytes + 1) as u64)
         .read_until(0, &mut buf)
         .map_err(|e| format!("Failed to read Varlink message: {}", e))?;
     if n == 0 {
         return Ok(None);
     }
-    if buf.len() > MAX_VARLINK_FRAME_BYTES {
+    if buf.len() > max_bytes {
         return Err(format!(
             "Varlink frame exceeded maximum size of {} bytes",
-            MAX_VARLINK_FRAME_BYTES
+            max_bytes
         ));
     }
     if buf.last() == Some(&0) {
@@ -406,6 +539,10 @@ pub fn read_message<R: BufRead, T: DeserializeOwned>(reader: &mut R) -> Result<O
     let parsed =
         serde_json::from_slice(&buf).map_err(|e| format!("Failed to parse Varlink JSON: {}", e))?;
     Ok(Some(parsed))
+}
+
+pub fn read_message<R: BufRead, T: DeserializeOwned>(reader: &mut R) -> Result<Option<T>, String> {
+    read_message_with_limit(reader, MAX_REQUEST_FRAME_BYTES)
 }
 
 pub fn error_reply(error_name: &str, message: &str) -> VarlinkReply {
@@ -462,7 +599,7 @@ impl VarlinkClient {
         };
         write_message(&mut self.stream, &req)?;
 
-        let reply: VarlinkReply = read_message(&mut self.reader)?
+        let reply: VarlinkReply = read_message_with_limit(&mut self.reader, MAX_REPLY_FRAME_BYTES)?
             .ok_or_else(|| "Connection closed by straylightd".to_string())?;
         if let Some(err) = reply.error {
             let msg = reply
@@ -541,8 +678,9 @@ impl VarlinkClient {
         write_message(&mut self.stream, &req)?;
 
         loop {
-            let reply: VarlinkReply = read_message(&mut self.reader)?
-                .ok_or_else(|| "Connection closed by straylightd during Sync".to_string())?;
+            let reply: VarlinkReply =
+                read_message_with_limit(&mut self.reader, MAX_REPLY_FRAME_BYTES)?
+                    .ok_or_else(|| "Connection closed by straylightd during Sync".to_string())?;
             if let Some(err) = reply.error {
                 let msg = reply
                     .parameters
@@ -661,9 +799,10 @@ impl VarlinkClient {
         write_message(&mut self.stream, &req)?;
 
         // Wait for daemon authorization + ready-for-fd signal
-        let ready_reply: VarlinkReply = read_message(&mut self.reader)?.ok_or_else(|| {
-            "Connection closed by straylightd during ImportLocalPackage".to_string()
-        })?;
+        let ready_reply: VarlinkReply =
+            read_message_with_limit(&mut self.reader, MAX_REPLY_FRAME_BYTES)?.ok_or_else(|| {
+                "Connection closed by straylightd during ImportLocalPackage".to_string()
+            })?;
         if let Some(err) = ready_reply.error {
             let msg = ready_reply
                 .parameters
@@ -676,8 +815,9 @@ impl VarlinkClient {
 
         send_fd(&self.stream, fd)?;
 
-        let final_reply: VarlinkReply = read_message(&mut self.reader)?
-            .ok_or_else(|| "Connection closed by straylightd after FD transfer".to_string())?;
+        let final_reply: VarlinkReply =
+            read_message_with_limit(&mut self.reader, MAX_REPLY_FRAME_BYTES)?
+                .ok_or_else(|| "Connection closed by straylightd after FD transfer".to_string())?;
         if let Some(err) = final_reply.error {
             let msg = final_reply
                 .parameters
@@ -690,6 +830,72 @@ impl VarlinkClient {
         let params = final_reply.parameters.unwrap_or(serde_json::Value::Null);
         let imp_val = params.get("imported").cloned().unwrap_or(params);
         serde_json::from_value(imp_val).map_err(|e| format!("Invalid LocalImportResult: {}", e))
+    }
+
+    pub fn search_packages(
+        &mut self,
+        queries: &[String],
+        group: Option<&str>,
+        refresh: bool,
+        offline: bool,
+    ) -> Result<SearchPackagesResult, String> {
+        let val = self.call_raw(
+            "org.freeside.straylight.SearchPackages",
+            serde_json::json!({
+                "queries": queries,
+                "group": group,
+                "refresh": refresh,
+                "offline": offline,
+            }),
+        )?;
+        let res_val = val.get("result").cloned().unwrap_or(val);
+        serde_json::from_value(res_val).map_err(|e| format!("Invalid SearchPackagesResult: {}", e))
+    }
+
+    pub fn list_packages(
+        &mut self,
+        explicit: bool,
+        local: bool,
+        upgradable: bool,
+        generation: Option<&str>,
+        refresh: bool,
+        offline: bool,
+    ) -> Result<ListPackagesResult, String> {
+        let val = self.call_raw(
+            "org.freeside.straylight.ListPackages",
+            serde_json::json!({
+                "explicit": explicit,
+                "local": local,
+                "upgradable": upgradable,
+                "generation": generation,
+                "refresh": refresh,
+                "offline": offline,
+            }),
+        )?;
+        let res_val = val.get("result").cloned().unwrap_or(val);
+        serde_json::from_value(res_val).map_err(|e| format!("Invalid ListPackagesResult: {}", e))
+    }
+
+    pub fn show_package(
+        &mut self,
+        name: &str,
+        files: bool,
+        generation: Option<&str>,
+        refresh: bool,
+        offline: bool,
+    ) -> Result<ShowPackageResult, String> {
+        let val = self.call_raw(
+            "org.freeside.straylight.ShowPackage",
+            serde_json::json!({
+                "name": name,
+                "files": files,
+                "generation": generation,
+                "refresh": refresh,
+                "offline": offline,
+            }),
+        )?;
+        let res_val = val.get("result").cloned().unwrap_or(val);
+        serde_json::from_value(res_val).map_err(|e| format!("Invalid ShowPackageResult: {}", e))
     }
 }
 
@@ -799,6 +1005,9 @@ mod tests {
             "method PinGeneration(",
             "method RemoveGenerations(",
             "method RollbackGeneration(",
+            "method SearchPackages(",
+            "method ListPackages(",
+            "method ShowPackage(",
         ] {
             assert!(
                 INTERFACE_DESCRIPTION.contains(method),
@@ -821,7 +1030,7 @@ mod tests {
     #[test]
     fn test_read_message_rejects_oversized_frame() {
         let (mut writer, reader_sock) = UnixStream::pair().unwrap();
-        let oversized = vec![b'a'; MAX_VARLINK_FRAME_BYTES + 128];
+        let oversized = vec![b'a'; MAX_REQUEST_FRAME_BYTES + 128];
         writer.write_all(&oversized).unwrap();
         writer.write_all(&[0]).unwrap();
         drop(writer);
@@ -829,6 +1038,39 @@ mod tests {
         let mut reader = BufReader::new(&reader_sock);
         let err = read_message::<_, VarlinkRequest>(&mut reader).unwrap_err();
         assert!(err.contains("exceeded maximum size"));
+    }
+
+    #[test]
+    fn test_asymmetric_reply_frame_allows_large_replies() {
+        let (mut writer, reader_sock) = UnixStream::pair().unwrap();
+        let large_desc = "x".repeat(MAX_REQUEST_FRAME_BYTES + 1024);
+        let reply = ok_reply(
+            serde_json::json!({
+                "result": ShowPackageResult {
+                    name: "bigpkg".to_string(),
+                    description: Some(large_desc.clone()),
+                    ..Default::default()
+                }
+            }),
+            false,
+        );
+        let mut frame = serde_json::to_vec(&reply).unwrap();
+        frame.push(0);
+        assert!(frame.len() > MAX_REQUEST_FRAME_BYTES);
+        std::thread::spawn(move || {
+            writer.write_all(&frame).unwrap();
+        });
+
+        let mut reader = BufReader::new(&reader_sock);
+        let decoded: VarlinkReply =
+            read_message_with_limit(&mut reader, MAX_REPLY_FRAME_BYTES)
+                .unwrap()
+                .unwrap();
+        let res: ShowPackageResult =
+            serde_json::from_value(decoded.parameters.unwrap().get("result").unwrap().clone())
+                .unwrap();
+        assert_eq!(res.name, "bigpkg");
+        assert_eq!(res.description.as_deref(), Some(large_desc.as_str()));
     }
 
     #[test]

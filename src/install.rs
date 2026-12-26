@@ -582,6 +582,7 @@ fn read_capped_entry<R: Read>(entry: &mut R, limit: usize, name: &str) -> Result
 struct TarMetadata {
     files_manifest: FilesManifest,
     pkg_manifest: PackageManifest,
+    pkg_manifest_raw: String,
 }
 
 fn read_tar_metadata(tarball_path: &Path) -> Result<TarMetadata, String> {
@@ -649,6 +650,7 @@ fn read_tar_metadata(tarball_path: &Path) -> Result<TarMetadata, String> {
     Ok(TarMetadata {
         files_manifest,
         pkg_manifest,
+        pkg_manifest_raw: pkg_manifest_str,
     })
 }
 
@@ -1148,13 +1150,15 @@ pub fn apply_package_tarball(
         }
     }
 
-    // Write /usr/lib/freeside/db/<pkg>.files
+    // Write /usr/lib/freeside/db/<pkg>.files and <pkg>.manifest
     let mut db_content = String::new();
     for p in &owned_files {
         db_content.push_str(p);
         db_content.push('\n');
     }
     write_atomic_bytes(&db_path, db_content.as_bytes())?;
+    let manifest_db_path = db_dir.join(format!("{}.manifest", pkg_name));
+    write_atomic_bytes(&manifest_db_path, meta.pkg_manifest_raw.as_bytes())?;
 
     Ok(InstallReport {
         pkg_name,
@@ -1271,6 +1275,15 @@ pub fn remove_package(pkg_name: &str, target_root: &Path) -> Result<RemoveReport
 
     fs::remove_file(&pkg_db_path)
         .map_err(|e| format!("Failed to remove db ledger {:?}: {}", pkg_db_path, e))?;
+    let manifest_db_path = db_dir.join(format!("{}.manifest", pkg_name));
+    if let Err(e) = fs::remove_file(&manifest_db_path)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(format!(
+            "Failed to remove db manifest {:?}: {}",
+            manifest_db_path, e
+        ));
+    }
 
     // Prune empty parent directories deepest-first
     let pruned_dirs = prune_empty_dirs(target_root, candidate_dirs);
@@ -2977,6 +2990,12 @@ gid = 0
             fs::read_to_string(root.join("usr/lib/freeside/db/libcap.files")).unwrap(),
             "usr/bin/getcap\n"
         );
+        assert!(root.join("usr/lib/freeside/db/libcap.manifest").is_file());
+
+        let rm = remove_package("libcap", &root).unwrap();
+        assert_eq!(rm.removed_files, 1);
+        assert!(!root.join("usr/lib/freeside/db/libcap.files").exists());
+        assert!(!root.join("usr/lib/freeside/db/libcap.manifest").exists());
 
         fs::remove_dir_all(&dir).unwrap();
     }
