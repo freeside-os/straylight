@@ -290,6 +290,34 @@ fn extract_build_id(tarball_path: &Path, pkg_name: &str, pkg_version: &str) -> S
 // Permissions / ownership application
 // ---------------------------------------------------------------------------
 
+fn ensure_dir_all_contained(
+    target_root: &Path,
+    dest_dir: &Path,
+    default_mode: u32,
+) -> Result<(), String> {
+    let mut missing = Vec::new();
+    let mut cur = dest_dir;
+    while cur != target_root && !cur.exists() {
+        missing.push(cur);
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        match fs::create_dir(dir) {
+            Ok(()) => {
+                // Explicitly override process umask so created directories are traversable.
+                fs::set_permissions(dir, Permissions::from_mode(default_mode))
+                    .map_err(|e| format!("Failed to set permissions on {:?}: {}", dir, e))?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("Failed to create dir {:?}: {}", dir, e)),
+        }
+    }
+    Ok(())
+}
+
 fn apply_mode_and_owner(path: &Path, mode_str: &str, uid: u32, gid: u32) -> Result<(), String> {
     // Apply ownership BEFORE permissions so S_ISUID / S_ISGID bits are not stripped by chown.
     apply_owner(path, uid, gid)?;
@@ -871,6 +899,18 @@ pub fn apply_package_tarball(
         ensure_contained_parent(target_root, &dest_path)?;
 
         if entry_type == EntryType::Directory {
+            let header_mode = format!("{:04o}", entry.header().mode().unwrap_or(0o755) & 0o7777);
+            let header_uid = entry.header().uid().unwrap_or(0) as u32;
+            let header_gid = entry.header().gid().unwrap_or(0) as u32;
+            let (dir_mode, dir_uid, dir_gid) = match record_map.get(&rel_path).copied() {
+                Some(rec) => (
+                    rec.mode.as_deref().unwrap_or(&header_mode),
+                    rec.uid.unwrap_or(header_uid),
+                    rec.gid.unwrap_or(header_gid),
+                ),
+                None => (header_mode.as_str(), header_uid, header_gid),
+            };
+            let mut needs_meta = true;
             if let Ok(m) = fs::symlink_metadata(&dest_path) {
                 if m.file_type().is_symlink() {
                     return Err(format!(
@@ -879,14 +919,24 @@ pub fn apply_package_tarball(
                     ));
                 }
                 if m.file_type().is_dir() {
-                    continue;
+                    let expected_mode = u32::from_str_radix(dir_mode, 8).map_err(|e| {
+                        format!("Invalid mode '{}' for {:?}: {}", dir_mode, dest_path, e)
+                    })?;
+                    let current_mode = m.mode() & 0o7777;
+                    needs_meta = current_mode != expected_mode
+                        || (is_root() && (m.uid() != dir_uid || m.gid() != dir_gid));
+                } else {
+                    fs::remove_file(&dest_path).map_err(|e| {
+                        format!("Failed to replace non-dir {:?} with dir: {}", dest_path, e)
+                    })?;
+                    ensure_dir_all_contained(target_root, &dest_path, 0o755)?;
                 }
-                fs::remove_file(&dest_path).map_err(|e| {
-                    format!("Failed to replace non-dir {:?} with dir: {}", dest_path, e)
-                })?;
+            } else {
+                ensure_dir_all_contained(target_root, &dest_path, 0o755)?;
             }
-            fs::create_dir_all(&dest_path)
-                .map_err(|e| format!("Failed to create dir {:?}: {}", dest_path, e))?;
+            if needs_meta {
+                apply_mode_and_owner(&dest_path, dir_mode, dir_uid, dir_gid)?;
+            }
             continue;
         }
 
@@ -952,9 +1002,7 @@ pub fn apply_package_tarball(
                 }
                 Err(_) => {
                     if let Some(parent) = dest_path.parent() {
-                        fs::create_dir_all(parent).map_err(|e| {
-                            format!("Failed to create dirs for {:?}: {}", dest_path, e)
-                        })?;
+                        ensure_dir_all_contained(target_root, parent, 0o755)?;
                     }
                     std::os::unix::fs::symlink(&link_target, &dest_path).map_err(|e| {
                         format!(
@@ -1030,6 +1078,9 @@ pub fn apply_package_tarball(
                     stats_skipped += 1;
                 }
                 FileStatus::Missing => {
+                    if let Some(parent) = dest_path.parent() {
+                        ensure_dir_all_contained(target_root, parent, 0o755)?;
+                    }
                     extract_and_verify_stream(
                         &mut entry,
                         &dest_path,
@@ -1102,8 +1153,7 @@ pub fn apply_package_tarball(
             }
             Err(_) => {
                 if let Some(parent) = dest_path.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("Failed to create dirs for {:?}: {}", dest_path, e))?;
+                    ensure_dir_all_contained(target_root, parent, 0o755)?;
                 }
                 fs::hard_link(&target_path, &dest_path).map_err(|e| {
                     format!(
@@ -2996,6 +3046,99 @@ gid = 0
         assert_eq!(rm.removed_files, 1);
         assert!(!root.join("usr/lib/freeside/db/libcap.files").exists());
         assert!(!root.join("usr/lib/freeside/db/libcap.manifest").exists());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_apply_package_tarball_applies_and_repairs_directory_modes() {
+        let dir = make_test_dir("dir_modes");
+        let root = dir.join("rootfs");
+        let existing_dir = root.join("usr/lib/x86_64-freeside-linux-musl");
+        fs::create_dir_all(&existing_dir).unwrap();
+        // Simulate a directory previously created under umask 0077.
+        fs::set_permissions(&existing_dir, Permissions::from_mode(0o700)).unwrap();
+
+        let (uid, gid) = test_uid_gid();
+        let content = b"libunwind";
+        let h = format!("{:x}", Sha256::digest(content));
+        let files_toml = format!(
+            "[[files]]\npath = \"./usr/lib/x86_64-freeside-linux-musl/libunwind.so.1\"\ntype = \"file\"\nsha256 = \"{}\"\nsize = {}\nmode = \"0755\"\nuid = {}\ngid = {}\n\n[[files]]\npath = \"./usr/share/implicit/parent/note.txt\"\ntype = \"file\"\nsha256 = \"{}\"\nsize = {}\nmode = \"0644\"\nuid = {}\ngid = {}\n",
+            h,
+            content.len(),
+            uid,
+            gid,
+            h,
+            content.len(),
+            uid,
+            gid
+        );
+        let manifest =
+            "[package]\nname = \"llvm\"\nversion = \"23.1.8\"\ndescription = \"x\"\ndependencies = []\n";
+
+        let tb = dir.join("llvm-23.1.8-1.tar.gz");
+        {
+            let out_file = File::create(&tb).unwrap();
+            let enc = GzEncoder::new(out_file, Compression::fast());
+            let mut builder = tar::Builder::new(enc);
+            for (n, d) in [
+                ("meta/package.manifest", manifest.as_bytes()),
+                ("meta/files.toml", files_toml.as_bytes()),
+            ] {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(d.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, n, d).unwrap();
+            }
+            // Explicit directory entry with 0755 (should repair existing 0700).
+            let mut dir_hdr = tar::Header::new_gnu();
+            dir_hdr.set_entry_type(EntryType::Directory);
+            dir_hdr.set_mode(0o755);
+            dir_hdr.set_size(0);
+            dir_hdr.set_cksum();
+            builder
+                .append_data(&mut dir_hdr, "usr/lib/x86_64-freeside-linux-musl", &[][..])
+                .unwrap();
+
+            // Regular file inside the repaired dir.
+            let mut file_hdr = tar::Header::new_gnu();
+            file_hdr.set_size(content.len() as u64);
+            file_hdr.set_mode(0o755);
+            file_hdr.set_cksum();
+            builder
+                .append_data(
+                    &mut file_hdr,
+                    "usr/lib/x86_64-freeside-linux-musl/libunwind.so.1",
+                    &content[..],
+                )
+                .unwrap();
+
+            // Regular file with missing implicit parent dirs (no Directory tar entry).
+            let mut file_hdr2 = tar::Header::new_gnu();
+            file_hdr2.set_size(content.len() as u64);
+            file_hdr2.set_mode(0o644);
+            file_hdr2.set_cksum();
+            builder
+                .append_data(
+                    &mut file_hdr2,
+                    "usr/share/implicit/parent/note.txt",
+                    &content[..],
+                )
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        apply_package_tarball(&tb, &root).unwrap();
+
+        let repaired_mode = fs::metadata(&existing_dir).unwrap().mode() & 0o7777;
+        assert_eq!(repaired_mode, 0o755);
+
+        let implicit_mode = fs::metadata(root.join("usr/share/implicit/parent"))
+            .unwrap()
+            .mode()
+            & 0o7777;
+        assert_eq!(implicit_mode, 0o755);
 
         fs::remove_dir_all(&dir).unwrap();
     }
