@@ -12,8 +12,8 @@ use straylight::sync::parse_duration_secs;
 use straylight::upload::{UploadOptions, upload_packages};
 use straylight::varlink::{
     DEFAULT_SOCKET_PATH, GenerationDiffResult, GenerationListResult, ListPackagesResult,
-    PackageChange, PruneResult, SearchPackagesResult, ShowPackageResult, StatusResult, SyncResult,
-    VarlinkClient,
+    PackageChange, PruneResult, RestoreResult, SearchPackagesResult, ShowPackageResult,
+    StatusResult, SyncResult, VarlinkClient,
 };
 
 #[derive(Parser, Debug)]
@@ -55,6 +55,12 @@ enum Commands {
         /// Compute delta without modifying Btrfs or /boot
         #[arg(short = 'n', long)]
         dry_run: bool,
+    },
+    /// Verify installed package integrity and restore drifted packages
+    Restore {
+        /// Check integrity and report drift without modifying the system
+        #[arg(long)]
+        check: bool,
     },
     /// Search available packages in the repository tree
     Search {
@@ -1113,6 +1119,133 @@ fn run_sync(
     Ok(())
 }
 
+fn render_restore_result(res: &RestoreResult) -> String {
+    let mut out = String::new();
+    for warning in &res.warnings {
+        let _ = writeln!(out, "{} {}", style("Warning:").yellow().bold(), warning);
+    }
+
+    if !res.drifted.is_empty() {
+        let _ = writeln!(
+            out,
+            "{} Drift detected in {} package(s) ({} checked):",
+            style("!").yellow().bold(),
+            res.drifted.len(),
+            res.checked_packages
+        );
+        for pkg in &res.drifted {
+            let _ = writeln!(
+                out,
+                "  {} {} {} {}",
+                style("~").yellow().bold(),
+                style(&pkg.package).bold(),
+                style(&pkg.version).dim(),
+                style(format!("(ledger v{})", pkg.ledger_version)).dim()
+            );
+            for drift in &pkg.drifts {
+                let _ = writeln!(
+                    out,
+                    "    {} {} ({}): {}",
+                    style("-").red().bold(),
+                    drift.path,
+                    style(&drift.kind).yellow(),
+                    drift.detail
+                );
+            }
+        }
+    }
+
+    if res.clean {
+        let suffix = if res.cached_check {
+            " (cached check)"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "{} All {} installed packages verified clean{}.",
+            style("✓").green().bold(),
+            res.checked_packages,
+            suffix
+        );
+    } else if !res.check_only
+        && let Some(gen_name) = &res.generation
+    {
+        let suffix = if res.cached_check {
+            " (from cached check)"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "{} Restored {} package(s) into generation {}{}",
+            style("✓").green().bold(),
+            res.restored.len(),
+            style(gen_name).cyan().bold(),
+            suffix
+        );
+        if !res.restored.is_empty() {
+            let _ = writeln!(out, "  Restored: {}", res.restored.join(", "));
+        }
+        if res.reboot_required {
+            let _ = writeln!(
+                out,
+                "  {} Reboot required to boot into restored generation {}.",
+                style("Notice:").cyan().bold(),
+                gen_name
+            );
+        }
+    }
+
+    out
+}
+
+fn run_restore(check: bool) -> Result<(), String> {
+    let mut client = VarlinkClient::connect(&socket_path())?;
+    let is_tty = Term::stderr().is_term();
+
+    let mut pb: Option<ProgressBar> = None;
+
+    let res = client.restore(check, |ev| {
+        if is_tty {
+            let bar = pb.get_or_insert_with(|| {
+                let bar = ProgressBar::new_spinner();
+                bar.set_style(
+                    ProgressStyle::with_template("{spinner:.cyan} [{pos}/{len}] {msg}")
+                        .unwrap_or_else(|_| ProgressStyle::default_spinner()),
+                );
+                bar.enable_steady_tick(Duration::from_millis(80));
+                bar
+            });
+            if let (Some(c), Some(t)) = (ev.current, ev.total) {
+                bar.set_length(t);
+                bar.set_position(c);
+            } else {
+                bar.set_length(0);
+            }
+            bar.set_message(format!("{}: {}", ev.phase, ev.message));
+        } else if let (Some(c), Some(t)) = (ev.current, ev.total) {
+            println!("  [{}/{}] {}: {}", c, t, ev.phase, ev.message);
+        } else {
+            println!("  {}: {}", ev.phase, ev.message);
+        }
+    });
+
+    if let Some(bar) = pb {
+        bar.finish_and_clear();
+    }
+
+    let res = res?;
+    print!("{}", render_restore_result(&res));
+    if check && !res.clean {
+        return Err(format!(
+            "Integrity check failed: {} drifted package(s) detected.",
+            res.drifted.len()
+        ));
+    }
+    Ok(())
+}
+
 fn run_status(as_json: bool, refresh: bool) -> Result<(), String> {
     let mut client = VarlinkClient::connect(&socket_path())?;
     let st = client.status_with_refresh(refresh)?;
@@ -1605,6 +1738,7 @@ fn execute(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Commands::Sync { dry_run } => run_sync(dry_run, &[], &[]),
+        Commands::Restore { check } => run_restore(check),
         Commands::Gen { command } => match command {
             GenCommands::List { json } => {
                 let mut client = VarlinkClient::connect(&socket_path())?;
@@ -2208,6 +2342,18 @@ mod tests {
                 .unwrap()
                 .command,
             Commands::Sync { dry_run: true }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["straylight", "restore"])
+                .unwrap()
+                .command,
+            Commands::Restore { check: false }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["straylight", "restore", "--check"])
+                .unwrap()
+                .command,
+            Commands::Restore { check: true }
         ));
         assert!(Cli::try_parse_from(["straylight", "install", "kitty"]).is_err());
         assert!(Cli::try_parse_from(["straylight", "uninstall", "kitty"]).is_err());

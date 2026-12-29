@@ -246,11 +246,37 @@ type ShowPackageResult (
     warning: ?string
 )
 
+type FileDrift (
+    path: string,
+    kind: string,
+    detail: string
+)
+
+type PackageDrift (
+    package: string,
+    version: string,
+    ledger_version: int,
+    drifts: []FileDrift
+)
+
+type RestoreResult (
+    check_only: bool,
+    checked_packages: int,
+    clean: bool,
+    drifted: []PackageDrift,
+    restored: []string,
+    warnings: []string,
+    generation: ?string,
+    reboot_required: bool,
+    cached_check: ?bool
+)
+
 method Hello(client_name: string, client_version: string, protocol_version: int) -> (info: HelloInfo)
 method Status(refresh: ?bool) -> (status: StatusResult)
 method AddPackages(packages: []string) -> (apps: []string)
 method RemovePackages(packages: []string) -> (apps: []string)
 method Sync(dry_run: ?bool, add_packages: ?[]string, remove_packages: ?[]string) -> (event: ?ProgressEvent, result: ?SyncResult)
+method Restore(check: ?bool) -> (event: ?ProgressEvent, result: ?RestoreResult)
 method Prune(keep: ?int, recover_only: ?bool, dry_run: ?bool, older_than_secs: ?int, clean_cache: ?bool) -> (removed_generations: []string, freed_bytes: int, dry_run: bool, generations_freed_bytes: int, boot_freed_bytes: int, cache_freed_bytes: int, removed_boot_entries: []string, removed_ukis: []string, removed_cache_files: int)
 method ListGenerations() -> (result: GenerationListResult)
 method DiffGenerations(from: string, to: ?string) -> (diff: GenerationDiffResult)

@@ -5,6 +5,23 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+struct UmaskGuard {
+    previous: rustix::fs::Mode,
+}
+
+impl UmaskGuard {
+    fn set(mode: u32) -> Self {
+        let previous = rustix::process::umask(rustix::fs::Mode::from_raw_mode(mode));
+        Self { previous }
+    }
+}
+
+impl Drop for UmaskGuard {
+    fn drop(&mut self) {
+        let _ = rustix::process::umask(self.previous);
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct TriggerFile {
     pub trigger: TriggerDef,
@@ -201,6 +218,10 @@ pub fn run_matching_triggers(
             }
             fs::create_dir_all(staging_root.join("proc"))
                 .map_err(|e| format!("Failed creating proc mountpoint for triggers: {}", e))?;
+            // Temporarily switch to standard 0022 umask while spawning triggers (e.g. depmod, hwdb)
+            // so generated files under @rootfs.next are world-readable (0644/0755) rather than
+            // inheriting straylightd's restrictive UMask=0077.
+            let _umask_guard = UmaskGuard::set(0o022);
             for argv in &invocations {
                 let out = build_trigger_command(staging_root, argv)
                     .output()
@@ -338,5 +359,17 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn test_trigger_umask_guard_sets_0022_and_restores() {
+        let _guard = UmaskGuard::set(0o022);
+        let out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("umask")
+            .output()
+            .expect("spawn sh to inspect umask");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0022");
     }
 }

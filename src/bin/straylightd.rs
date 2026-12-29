@@ -483,6 +483,72 @@ fn handle_client(mut stream: UnixStream, creds: PeerCredentials) {
                     }
                 }
             }
+            "org.freeside.straylight.Restore" => {
+                let check = req
+                    .parameters
+                    .get("check")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                // Read-only integrity checks do not mutate system state or require admin auth
+                let _mut_guard = if !check {
+                    let details = HashMap::new();
+                    if let Err(e) = authorize(
+                        &creds,
+                        "org.freeside.straylight.sync",
+                        details,
+                        Some(&stream),
+                    ) {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &error_reply(e.varlink_error_code(), e.message()),
+                        );
+                        continue;
+                    }
+                    let Ok(guard) = MUTATION_MUTEX.try_lock() else {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &error_reply(
+                                "org.freeside.straylight.SyncInProgress",
+                                "another straylight transaction is already running",
+                            ),
+                        );
+                        continue;
+                    };
+                    Some(guard)
+                } else {
+                    None
+                };
+
+                let mut engine =
+                    SyncEngine::new(SyncPaths::system_defaults(), LiveBtrfsBackend::new());
+                let res = engine.restore(check, |ev| {
+                    if req.more && !oneway {
+                        let _ = write_message(
+                            &mut stream,
+                            &ok_reply(serde_json::json!({ "event": ev }), true),
+                        );
+                    }
+                });
+                match res {
+                    Ok(restore_res) => {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &ok_reply(serde_json::json!({ "result": restore_res }), false),
+                        );
+                    }
+                    Err(e) => {
+                        send_reply(
+                            &mut stream,
+                            oneway,
+                            &error_reply(e.varlink_error_code(), e.message()),
+                        );
+                    }
+                }
+            }
             "org.freeside.straylight.Prune" => {
                 let keep = req
                     .parameters

@@ -160,6 +160,35 @@ pub struct SyncResult {
     pub cached_packages: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileDrift {
+    pub path: String,
+    pub kind: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PackageDrift {
+    pub package: String,
+    pub version: String,
+    pub ledger_version: u32,
+    pub drifts: Vec<FileDrift>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreResult {
+    pub check_only: bool,
+    pub checked_packages: u64,
+    pub clean: bool,
+    pub drifted: Vec<PackageDrift>,
+    pub restored: Vec<String>,
+    pub warnings: Vec<String>,
+    pub generation: Option<String>,
+    pub reboot_required: bool,
+    #[serde(default)]
+    pub cached_check: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct StatusResult {
     pub active_subvolume: String,
@@ -711,6 +740,48 @@ impl VarlinkClient {
         }
     }
 
+    pub fn restore<F: FnMut(ProgressEvent)>(
+        &mut self,
+        check: bool,
+        mut on_progress: F,
+    ) -> Result<RestoreResult, String> {
+        let req = VarlinkRequest {
+            method: "org.freeside.straylight.Restore".to_string(),
+            parameters: serde_json::json!({
+                "check": check,
+            }),
+            more: true,
+            oneway: false,
+        };
+        write_message(&mut self.stream, &req)?;
+
+        loop {
+            let reply: VarlinkReply =
+                read_message_with_limit(&mut self.reader, MAX_REPLY_FRAME_BYTES)?
+                    .ok_or_else(|| "Connection closed by straylightd during Restore".to_string())?;
+            if let Some(err) = reply.error {
+                let msg = reply
+                    .parameters
+                    .as_ref()
+                    .and_then(|p| p.get("message"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&err);
+                return Err(format!("{}: {}", err, msg));
+            }
+            let params = reply.parameters.unwrap_or(serde_json::Value::Null);
+            if let Some(ev_val) = params.get("event").filter(|v| !v.is_null())
+                && let Ok(ev) = serde_json::from_value::<ProgressEvent>(ev_val.clone())
+            {
+                on_progress(ev);
+            }
+            if reply.continues != Some(true) {
+                let res_val = params.get("result").cloned().unwrap_or(params);
+                return serde_json::from_value(res_val)
+                    .map_err(|e| format!("Invalid RestoreResult: {}", e));
+            }
+        }
+    }
+
     pub fn prune(&mut self, keep: u64, recover_only: bool) -> Result<PruneResult, String> {
         self.prune_with_options(keep, recover_only, false, None, false)
     }
@@ -1006,6 +1077,7 @@ mod tests {
             "method AddPackages(",
             "method RemovePackages(",
             "method Sync(",
+            "method Restore(",
             "method Prune(",
             "method ListGenerations(",
             "method DiffGenerations(",
