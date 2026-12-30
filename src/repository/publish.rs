@@ -1,25 +1,33 @@
-use crate::error::StraylightError;
-use crate::install::{compute_sha256_of_file, create_unique_temp_file, verify_tarball_integrity};
-use crate::repo::{DOMAIN_HEAD_V1, DOMAIN_TREE_V1, compute_merkle_tree_hash, validate_branch_name};
-use crate::schema::{
-    BuildProvenance, HeadManifest, PackageManifest, ProfileDef, RepoPackage, RepoTreeManifest,
-    load_toml, write_toml_atomic,
+use crate::foundation::atomic_fs::{
+    create_unique_temp_file, load_toml, write_atomic_bytes, write_toml_atomic,
 };
-use ed25519_dalek::{Signer, SigningKey};
+pub use crate::foundation::crypto::KeypairPaths;
+use crate::foundation::crypto::{compute_sha256_of_file, encode_hex};
+pub use crate::foundation::crypto::{
+    generate_ed25519_keypair, load_ed25519_signing_key, sign_manifest_bytes,
+};
+use crate::foundation::error::StraylightError;
+use crate::foundation::time::format_utc_rfc3339_now;
+use crate::foundation::validation::{sanitize_rel_path, validate_branch_name};
+use crate::package::archive::verify_tarball_integrity;
+use crate::package::manifest::{
+    BuildProvenance, FileRecord, FilesManifest, PackageManifest, PackageMeta,
+};
+use crate::repository::client::{DOMAIN_HEAD_V1, DOMAIN_TREE_V1};
+use crate::repository::model::{
+    HeadManifest, ProfileDef, RepoPackage, RepoTreeManifest, compute_merkle_tree_hash,
+};
 use flate2::read::GzDecoder;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
-use tar::Archive;
+use tar::{Archive, EntryType};
 
-const ED25519_PKCS8_PREFIX: [u8; 16] = [
-    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
-];
+const MAX_META_TOML_BYTES: usize = 1024 * 1024;
+const MAX_FILES_TOML_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct ProfilesFile {
@@ -70,279 +78,52 @@ pub struct GenerateRepoResult {
 }
 
 #[derive(Debug, Clone)]
-pub struct KeypairPaths {
-    pub key_id: String,
-    pub secret_key_path: PathBuf,
-    pub public_key_path: PathBuf,
-}
-
-#[derive(Debug, Clone)]
 pub struct SignRepoResult {
     pub head_sig_paths: Vec<PathBuf>,
     pub tree_sig_paths: Vec<PathBuf>,
+}
+
+struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
 }
 
 fn io_err(e: std::io::Error) -> StraylightError {
     StraylightError::TransactionFailed(e.to_string())
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut s, "{:02x}", b);
-    }
-    s
-}
-
-fn decode_hex_32(hex_str: &str) -> Result<[u8; 32], StraylightError> {
-    let trimmed = hex_str.trim();
-    if trimmed.len() != 64 {
-        return Err(StraylightError::InvalidInput(format!(
-            "Expected 64 hex chars for Ed25519 key, got {}",
-            trimmed.len()
+fn read_capped_entry_string<R: Read>(
+    entry: R,
+    limit: usize,
+    entry_name: &str,
+    label: &str,
+) -> Result<String, StraylightError> {
+    let mut buf = Vec::new();
+    entry
+        .take((limit + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(io_err)?;
+    if buf.len() > limit {
+        return Err(StraylightError::Integrity(format!(
+            "{} in {} exceeded maximum size of {} bytes",
+            entry_name, label, limit
         )));
     }
-    let mut out = [0u8; 32];
-    for (i, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let s = std::str::from_utf8(chunk)
-            .map_err(|_| StraylightError::InvalidInput("Invalid UTF-8 in hex key".to_string()))?;
-        out[i] = u8::from_str_radix(s, 16)
-            .map_err(|_| StraylightError::InvalidInput("Invalid hex digit in key".to_string()))?;
-    }
-    Ok(out)
-}
-
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((triple >> 6) & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(triple & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-fn base64_decode(input: &str) -> Result<Vec<u8>, StraylightError> {
-    fn val(b: u8) -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-
-    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if !clean.len().is_multiple_of(4) {
-        return Err(StraylightError::InvalidInput(
-            "Invalid base64 length in PEM key".to_string(),
-        ));
-    }
-    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
-    for (idx, chunk) in clean.as_chunks::<4>().0.iter().enumerate() {
-        let is_last = (idx + 1) * 4 == clean.len();
-        let a = val(chunk[0]).ok_or_else(|| {
-            StraylightError::InvalidInput("Invalid base64 character in PEM key".to_string())
-        })?;
-        let b = val(chunk[1]).ok_or_else(|| {
-            StraylightError::InvalidInput("Invalid base64 character in PEM key".to_string())
-        })?;
-        let pad2 = chunk[2] == b'=';
-        let pad3 = chunk[3] == b'=';
-        if (pad2 || pad3) && !is_last {
-            return Err(StraylightError::InvalidInput(
-                "Invalid base64 padding in PEM key".to_string(),
-            ));
-        }
-        let c = if pad2 {
-            0
-        } else {
-            val(chunk[2]).ok_or_else(|| {
-                StraylightError::InvalidInput("Invalid base64 character in PEM key".to_string())
-            })?
-        };
-        let d = if pad3 {
-            0
-        } else {
-            val(chunk[3]).ok_or_else(|| {
-                StraylightError::InvalidInput("Invalid base64 character in PEM key".to_string())
-            })?
-        };
-        out.push((a << 2) | (b >> 4));
-        if !pad2 {
-            out.push((b << 4) | (c >> 2));
-        }
-        if !pad3 {
-            out.push((c << 6) | d);
-        }
-    }
-    Ok(out)
-}
-
-fn format_utc_rfc3339_now() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
-
-    // Howard Hinnant's civil-from-days algorithm (UTC)
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        year, m, d, hour, min, sec
-    )
-}
-
-pub fn load_ed25519_signing_key(path: &Path) -> Result<SigningKey, StraylightError> {
-    let raw = fs::read(path).map_err(|e| {
-        StraylightError::InvalidInput(format!(
-            "Failed reading signing key {}: {}",
-            path.display(),
-            e
+    String::from_utf8(buf).map_err(|e| {
+        StraylightError::Integrity(format!(
+            "Invalid UTF-8 in {} of {}: {}",
+            entry_name, label, e
         ))
-    })?;
-
-    if raw.windows(8).any(|w| w == b"-----BEG") {
-        let text = std::str::from_utf8(&raw).map_err(|_| {
-            StraylightError::InvalidInput(format!("PEM key {} is not valid UTF-8", path.display()))
-        })?;
-        let mut body = String::new();
-        let mut in_block = false;
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed == "-----BEGIN PRIVATE KEY-----" {
-                in_block = true;
-                continue;
-            }
-            if trimmed == "-----END PRIVATE KEY-----" {
-                break;
-            }
-            if trimmed.starts_with("-----BEGIN ") {
-                return Err(StraylightError::InvalidInput(format!(
-                    "Unsupported PEM block '{}' in {}; expected PKCS#8 PRIVATE KEY",
-                    trimmed,
-                    path.display()
-                )));
-            }
-            if in_block {
-                body.push_str(trimmed);
-            }
-        }
-        if body.is_empty() {
-            return Err(StraylightError::InvalidInput(format!(
-                "Missing PKCS#8 PRIVATE KEY block in {}",
-                path.display()
-            )));
-        }
-        let der = base64_decode(&body)?;
-        if der.len() != 48 || !der.starts_with(&ED25519_PKCS8_PREFIX) {
-            return Err(StraylightError::InvalidInput(format!(
-                "Key {} is not an Ed25519 PKCS#8 private key",
-                path.display()
-            )));
-        }
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&der[16..48]);
-        return Ok(SigningKey::from_bytes(&seed));
-    }
-
-    if let Ok(text) = std::str::from_utf8(&raw) {
-        let trimmed = text.trim();
-        if trimmed.len() == 64 {
-            let seed = decode_hex_32(trimmed)?;
-            return Ok(SigningKey::from_bytes(&seed));
-        }
-    }
-
-    if raw.len() == 32 {
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&raw);
-        return Ok(SigningKey::from_bytes(&seed));
-    }
-
-    Err(StraylightError::InvalidInput(format!(
-        "Unsupported Ed25519 private key format in {}",
-        path.display()
-    )))
-}
-
-pub fn sign_manifest_bytes(domain: &[u8], payload: &[u8], signing_key: &SigningKey) -> String {
-    let mut message = Vec::with_capacity(domain.len() + payload.len());
-    message.extend_from_slice(domain);
-    message.extend_from_slice(payload);
-    let sig = signing_key.sign(&message);
-    encode_hex(&sig.to_bytes())
-}
-
-pub fn generate_ed25519_keypair(output_dir: &Path) -> Result<KeypairPaths, StraylightError> {
-    fs::create_dir_all(output_dir).map_err(io_err)?;
-    let mut seed = [0u8; 32];
-    let mut rng_file = fs::File::open("/dev/urandom").map_err(|e| {
-        StraylightError::TransactionFailed(format!(
-            "Failed opening /dev/urandom for key generation: {}",
-            e
-        ))
-    })?;
-    rng_file.read_exact(&mut seed).map_err(io_err)?;
-
-    let sk = SigningKey::from_bytes(&seed);
-    let pk_bytes = sk.verifying_key().to_bytes();
-    let key_id_full = encode_hex(&Sha256::digest(pk_bytes));
-    let key_id = key_id_full[..16].to_string();
-
-    let mut pkcs8_der = Vec::with_capacity(48);
-    pkcs8_der.extend_from_slice(&ED25519_PKCS8_PREFIX);
-    pkcs8_der.extend_from_slice(&seed);
-    let b64 = base64_encode(&pkcs8_der);
-    let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
-    for chunk in b64.as_bytes().chunks(64) {
-        pem.push_str(std::str::from_utf8(chunk).unwrap());
-        pem.push('\n');
-    }
-    pem.push_str("-----END PRIVATE KEY-----\n");
-
-    let sk_path = output_dir.join(format!("{}.key", key_id));
-    let pk_path = output_dir.join(format!("{}.pub", key_id));
-
-    fs::write(&sk_path, pem.as_bytes()).map_err(io_err)?;
-    fs::set_permissions(&sk_path, fs::Permissions::from_mode(0o600)).map_err(io_err)?;
-    fs::write(&pk_path, format!("{}\n", encode_hex(&pk_bytes))).map_err(io_err)?;
-
-    Ok(KeypairPaths {
-        key_id,
-        secret_key_path: sk_path,
-        public_key_path: pk_path,
     })
 }
 
@@ -382,7 +163,8 @@ pub fn sign_repo_dir(
         let head_bytes = fs::read(&head_path).map_err(io_err)?;
         let head_sig = sign_manifest_bytes(DOMAIN_HEAD_V1, &head_bytes, &sk);
         let sig_path = PathBuf::from(format!("{}.sig", head_path.display()));
-        fs::write(&sig_path, format!("{}\n", head_sig)).map_err(io_err)?;
+        write_atomic_bytes(&sig_path, format!("{}\n", head_sig).as_bytes())
+            .map_err(StraylightError::TransactionFailed)?;
         head_sig_paths.push(sig_path);
     }
 
@@ -400,7 +182,8 @@ pub fn sign_repo_dir(
             let tree_bytes = fs::read(&tree_path).map_err(io_err)?;
             let tree_sig = sign_manifest_bytes(DOMAIN_TREE_V1, &tree_bytes, &sk);
             let sig_path = PathBuf::from(format!("{}.sig", tree_path.display()));
-            fs::write(&sig_path, format!("{}\n", tree_sig)).map_err(io_err)?;
+            write_atomic_bytes(&sig_path, format!("{}\n", tree_sig).as_bytes())
+                .map_err(StraylightError::TransactionFailed)?;
             tree_sig_paths.push(sig_path);
         }
     }
@@ -526,50 +309,18 @@ pub fn read_tarball_manifest_and_provenance(
     Ok((name, version, provenance))
 }
 
-fn read_tarball_package_meta_and_provenance(
-    tarball_path: &Path,
-) -> Result<(crate::schema::PackageMeta, Option<BuildProvenance>), StraylightError> {
-    let file = fs::File::open(tarball_path).map_err(io_err)?;
-    let gz = GzDecoder::new(file);
-    let mut archive = Archive::new(gz);
-    let mut manifest_text: Option<String> = None;
-    let mut build_text: Option<String> = None;
-
-    for entry in archive.entries().map_err(io_err)? {
-        let entry = entry.map_err(io_err)?;
-        let path = entry.path().map_err(io_err)?;
-        let norm = path.to_string_lossy().trim_start_matches("./").to_string();
-        if norm == "meta/package.manifest" {
-            let mut s = String::new();
-            entry
-                .take(1024 * 1024)
-                .read_to_string(&mut s)
-                .map_err(io_err)?;
-            manifest_text = Some(s);
-        } else if norm == "meta/build.toml" {
-            let mut s = String::new();
-            entry
-                .take(1024 * 1024)
-                .read_to_string(&mut s)
-                .map_err(io_err)?;
-            build_text = Some(s);
-        }
-        if manifest_text.is_some() && build_text.is_some() {
-            break;
-        }
-    }
-
+fn parse_manifest_and_provenance(
+    manifest_text: Option<String>,
+    build_text: Option<String>,
+    label: &str,
+) -> Result<(PackageMeta, Option<BuildProvenance>), StraylightError> {
     let manifest_raw = manifest_text.ok_or_else(|| {
-        StraylightError::InvalidInput(format!(
-            "Tarball {} missing meta/package.manifest",
-            tarball_path.display()
-        ))
+        StraylightError::InvalidInput(format!("Tarball {} missing meta/package.manifest", label))
     })?;
     let parsed: PackageManifest = toml::from_str(&manifest_raw).map_err(|e| {
         StraylightError::InvalidInput(format!(
             "Failed parsing meta/package.manifest in {}: {}",
-            tarball_path.display(),
-            e
+            label, e
         ))
     })?;
     if parsed
@@ -580,20 +331,205 @@ fn read_tarball_package_meta_and_provenance(
     {
         return Err(StraylightError::InvalidInput(format!(
             "meta/package.manifest in {} missing package.name",
-            tarball_path.display()
+            label
         )));
     }
     let provenance = match build_text {
         Some(raw) => Some(toml::from_str::<BuildProvenance>(&raw).map_err(|e| {
             StraylightError::InvalidInput(format!(
                 "Failed parsing meta/build.toml in {}: {}",
-                tarball_path.display(),
-                e
+                label, e
             ))
         })?),
         None => None,
     };
     Ok((parsed.package, provenance))
+}
+
+pub fn read_tarball_package_meta_and_provenance_from_reader<R: Read>(
+    reader: R,
+    label: &str,
+) -> Result<(PackageMeta, Option<BuildProvenance>), StraylightError> {
+    let gz = GzDecoder::new(reader);
+    let mut archive = Archive::new(gz);
+    let mut manifest_text: Option<String> = None;
+    let mut build_text: Option<String> = None;
+
+    for entry in archive.entries().map_err(io_err)? {
+        let entry = entry.map_err(io_err)?;
+        let path = entry.path().map_err(io_err)?;
+        let norm = path.to_string_lossy().trim_start_matches("./").to_string();
+        if norm == "meta/package.manifest" {
+            manifest_text = Some(read_capped_entry_string(
+                entry,
+                MAX_META_TOML_BYTES,
+                "meta/package.manifest",
+                label,
+            )?);
+        } else if norm == "meta/build.toml" {
+            build_text = Some(read_capped_entry_string(
+                entry,
+                MAX_META_TOML_BYTES,
+                "meta/build.toml",
+                label,
+            )?);
+        }
+        if manifest_text.is_some() && build_text.is_some() {
+            break;
+        }
+    }
+
+    parse_manifest_and_provenance(manifest_text, build_text, label)
+}
+
+pub fn verify_and_read_tarball_from_reader<R: Read>(
+    reader: R,
+    label: &str,
+) -> Result<(String, PackageMeta, Option<BuildProvenance>), StraylightError> {
+    let mut hashing = HashingReader {
+        inner: reader,
+        hasher: Sha256::new(),
+    };
+    let mut manifest_text: Option<String> = None;
+    let mut files_text: Option<String> = None;
+    let mut build_text: Option<String> = None;
+    let mut payload_entries: Vec<(String, EntryType)> = Vec::new();
+
+    {
+        let gz = GzDecoder::new(&mut hashing);
+        let mut archive = Archive::new(gz);
+        for entry_result in archive.entries().map_err(|e| {
+            StraylightError::Integrity(format!("Failed reading tar {}: {}", label, e))
+        })? {
+            let entry = entry_result.map_err(|e| {
+                StraylightError::Integrity(format!("Failed reading tar entry in {}: {}", label, e))
+            })?;
+            let path_str = entry
+                .path()
+                .map_err(|e| {
+                    StraylightError::Integrity(format!(
+                        "Failed reading entry path in {}: {}",
+                        label, e
+                    ))
+                })?
+                .to_string_lossy()
+                .to_string();
+            let rel_path = sanitize_rel_path(&path_str).map_err(StraylightError::Integrity)?;
+            if rel_path == "meta/package.manifest" {
+                manifest_text = Some(read_capped_entry_string(
+                    entry,
+                    MAX_META_TOML_BYTES,
+                    "meta/package.manifest",
+                    label,
+                )?);
+                continue;
+            }
+            if rel_path == "meta/files.toml" {
+                files_text = Some(read_capped_entry_string(
+                    entry,
+                    MAX_FILES_TOML_BYTES,
+                    "meta/files.toml",
+                    label,
+                )?);
+                continue;
+            }
+            if rel_path == "meta/build.toml" {
+                build_text = Some(read_capped_entry_string(
+                    entry,
+                    MAX_META_TOML_BYTES,
+                    "meta/build.toml",
+                    label,
+                )?);
+                continue;
+            }
+            if rel_path.is_empty() || rel_path == "meta" || rel_path.starts_with("meta/") {
+                continue;
+            }
+            let entry_type = entry.header().entry_type();
+            if entry_type == EntryType::Directory {
+                continue;
+            }
+            payload_entries.push((rel_path, entry_type));
+        }
+
+        let mut gz = archive.into_inner();
+        std::io::copy(&mut gz, &mut std::io::sink()).map_err(|e| {
+            StraylightError::Integrity(format!("Failed finishing gzip stream {}: {}", label, e))
+        })?;
+    }
+    std::io::copy(&mut hashing, &mut std::io::sink()).map_err(|e| {
+        StraylightError::Integrity(format!("Failed draining stream {}: {}", label, e))
+    })?;
+    let sha256 = encode_hex(&hashing.hasher.finalize());
+
+    let files_raw = files_text.ok_or_else(|| {
+        StraylightError::Integrity(format!("Tarball {} missing meta/files.toml", label))
+    })?;
+    let files_manifest: FilesManifest = toml::from_str(&files_raw).map_err(|e| {
+        StraylightError::Integrity(format!(
+            "Failed parsing meta/files.toml in {}: {}",
+            label, e
+        ))
+    })?;
+    let mut record_map: HashMap<String, &FileRecord> = HashMap::new();
+    for rec in &files_manifest.files {
+        let clean = sanitize_rel_path(&rec.path).map_err(StraylightError::Integrity)?;
+        record_map.insert(clean, rec);
+    }
+
+    for (rel_path, entry_type) in payload_entries {
+        let rec = record_map.get(&rel_path).copied().ok_or_else(|| {
+            StraylightError::Integrity(format!(
+                "Package integrity failure in {}: undeclared entry '{}' not in meta/files.toml",
+                label, rel_path
+            ))
+        })?;
+        if entry_type == EntryType::Symlink {
+            if rec.file_type != "symlink" {
+                return Err(StraylightError::Integrity(format!(
+                    "Package integrity failure in {}: tar symlink '{}' declared as type '{}'",
+                    label, rel_path, rec.file_type
+                )));
+            }
+        } else if entry_type == EntryType::Link {
+            if rec.file_type != "hardlink" {
+                return Err(StraylightError::Integrity(format!(
+                    "Package integrity failure in {}: tar hardlink '{}' declared as type '{}'",
+                    label, rel_path, rec.file_type
+                )));
+            }
+        } else if entry_type == EntryType::Regular || entry_type == EntryType::GNUSparse {
+            if rec.file_type != "file" {
+                return Err(StraylightError::Integrity(format!(
+                    "Package integrity failure in {}: tar regular file '{}' declared as type '{}'",
+                    label, rel_path, rec.file_type
+                )));
+            }
+            if rec.sha256.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                return Err(StraylightError::Integrity(format!(
+                    "Package integrity failure in {}: missing sha256 in meta/files.toml for '{}'",
+                    label, rel_path
+                )));
+            }
+        } else {
+            return Err(StraylightError::Integrity(format!(
+                "Package integrity failure in {}: unsupported tar entry type {:?} for '{}'",
+                label, entry_type, rel_path
+            )));
+        }
+    }
+
+    let (pkg_meta, provenance) = parse_manifest_and_provenance(manifest_text, build_text, label)
+        .map_err(|e| StraylightError::Integrity(e.message().to_string()))?;
+    Ok((sha256, pkg_meta, provenance))
+}
+
+fn read_tarball_package_meta_and_provenance(
+    tarball_path: &Path,
+) -> Result<(PackageMeta, Option<BuildProvenance>), StraylightError> {
+    let file = fs::File::open(tarball_path).map_err(io_err)?;
+    let label = tarball_path.display().to_string();
+    read_tarball_package_meta_and_provenance_from_reader(file, &label)
 }
 
 fn load_all_package_manifests(
@@ -745,6 +681,36 @@ fn resolve_profile_packages(
     Ok(resolved.into_iter().collect())
 }
 
+/// Build a new Merkle-hashed `RepoTreeManifest` in memory by overlaying `overlaid_packages`
+/// onto `base_tree` while resolving profiles from `packages_dir` and `profiles_path`.
+pub fn build_overlay_tree_manifest(
+    base_tree: &RepoTreeManifest,
+    packages_dir: &Path,
+    profiles_path: &Path,
+    overlaid_packages: BTreeMap<String, RepoPackage>,
+) -> Result<RepoTreeManifest, StraylightError> {
+    let manifests = load_all_package_manifests(packages_dir)?;
+    let profiles = load_profiles(profiles_path)?;
+
+    let mut resolved_profiles: BTreeMap<String, ProfileDef> = BTreeMap::new();
+    for profile_name in profiles.keys() {
+        let pkgs = resolve_profile_packages(profile_name, &profiles, &manifests)?;
+        resolved_profiles.insert(profile_name.clone(), ProfileDef { packages: pkgs });
+    }
+
+    let mut package_records = base_tree.packages.clone();
+    package_records.extend(overlaid_packages);
+
+    let mut tree_manifest = RepoTreeManifest {
+        tree: String::new(),
+        profiles: resolved_profiles,
+        packages: package_records,
+    };
+    let tree_hash = compute_merkle_tree_hash(&tree_manifest);
+    tree_manifest.tree = tree_hash;
+    Ok(tree_manifest)
+}
+
 pub fn find_package_tarball_any_build(
     tarballs_dir: &Path,
     pkg_name: &str,
@@ -858,8 +824,7 @@ pub fn generate_repo(opts: &GenerateRepoOptions) -> Result<GenerateRepoResult, S
                     caidx: None,
                     src_commit: None,
                     recipe_sha256: None,
-                    description: (!m.description.trim().is_empty())
-                        .then(|| m.description.clone()),
+                    description: (!m.description.trim().is_empty()).then(|| m.description.clone()),
                     group: m.group.clone(),
                     dependencies: m.dependencies.clone(),
                 },
@@ -913,7 +878,8 @@ pub fn generate_repo(opts: &GenerateRepoOptions) -> Result<GenerateRepoResult, S
     let tree_toml_path = trees_dir.join(format!("{}.toml", tree_hash));
     let tree_toml = toml::to_string_pretty(&tree_manifest)
         .map_err(|e| StraylightError::TransactionFailed(format!("TOML encode error: {}", e)))?;
-    fs::write(&tree_toml_path, tree_toml.as_bytes()).map_err(io_err)?;
+    write_atomic_bytes(&tree_toml_path, tree_toml.as_bytes())
+        .map_err(StraylightError::TransactionFailed)?;
     let tree_sha256 = encode_hex(&Sha256::digest(tree_toml.as_bytes()));
 
     let branch_dir = opts.output_dir.join("branches").join(&opts.branch);
@@ -927,19 +893,36 @@ pub fn generate_repo(opts: &GenerateRepoOptions) -> Result<GenerateRepoResult, S
     };
     write_toml_atomic(&head_toml_path, &head_manifest)
         .map_err(StraylightError::TransactionFailed)?;
+    if opts.branch == "main" {
+        let history_path = branch_dir.join("history");
+        let existing = fs::read_to_string(&history_path).unwrap_or_default();
+        let mut history: Vec<&str> = existing
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && *l != tree_hash)
+            .collect();
+        history.push(&tree_hash);
+        let history_body = format!("{}\n", history.join("\n"));
+        write_atomic_bytes(&history_path, history_body.as_bytes())
+            .map_err(StraylightError::TransactionFailed)?;
+    }
     let head_toml = fs::read(&head_toml_path).map_err(io_err)?;
 
     let mut signed = false;
     if let Some(key_path) = &opts.signing_key {
         let sk = load_ed25519_signing_key(key_path)?;
         let tree_sig = sign_manifest_bytes(DOMAIN_TREE_V1, tree_toml.as_bytes(), &sk);
-        fs::write(
-            PathBuf::from(format!("{}.sig", tree_toml_path.display())),
-            format!("{}\n", tree_sig),
+        write_atomic_bytes(
+            &PathBuf::from(format!("{}.sig", tree_toml_path.display())),
+            format!("{}\n", tree_sig).as_bytes(),
         )
-        .map_err(io_err)?;
+        .map_err(StraylightError::TransactionFailed)?;
         let head_sig = sign_manifest_bytes(DOMAIN_HEAD_V1, &head_toml, &sk);
-        fs::write(branch_dir.join("head.toml.sig"), format!("{}\n", head_sig)).map_err(io_err)?;
+        write_atomic_bytes(
+            &branch_dir.join("head.toml.sig"),
+            format!("{}\n", head_sig).as_bytes(),
+        )
+        .map_err(StraylightError::TransactionFailed)?;
         signed = true;
     }
 
@@ -958,7 +941,9 @@ pub fn generate_repo(opts: &GenerateRepoOptions) -> Result<GenerateRepoResult, S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repo::verify_manifest_signature_with_domain;
+    use crate::foundation::crypto::decode_hex_bytes;
+    use crate::repository::client::verify_manifest_signature_with_domain;
+    use std::os::unix::fs::PermissionsExt;
 
     fn write_manifest(packages_dir: &Path, name: &str, group: &str, version: &str, deps: &[&str]) {
         let pkg_dir = packages_dir.join(name);
@@ -1089,7 +1074,7 @@ packages = ["openssh"]
             0o600
         );
         let pub_hex = fs::read_to_string(&kp.public_key_path).unwrap();
-        let pub_bytes = decode_hex_32(&pub_hex).unwrap();
+        let pub_bytes = decode_hex_bytes::<32>(&pub_hex).unwrap();
         let vk = ed25519_dalek::VerifyingKey::from_bytes(&pub_bytes).unwrap();
 
         // Generate unsigned first, then sign via sign_repo_dir
@@ -1388,11 +1373,53 @@ packages = ["openssh"]
         .unwrap();
         let tree: RepoTreeManifest = load_toml(&res.tree_path).unwrap();
         let rg = &tree.packages["ripgrep"];
-        assert_eq!(
-            rg.description.as_deref(),
-            Some("Fast line-oriented search")
-        );
+        assert_eq!(rg.description.as_deref(), Some("Fast line-oriented search"));
         assert_eq!(rg.group.as_deref(), Some("tools"));
         assert_eq!(rg.dependencies, vec!["musl"]);
+    }
+
+    #[test]
+    fn test_build_overlay_tree_manifest_in_memory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let packages_dir = tmp.path().join("packages");
+        write_manifest(&packages_dir, "musl", "base", "1.2.6", &[]);
+        write_manifest(&packages_dir, "zlib", "base", "1.3.2", &["musl"]);
+        let profiles_path = tmp.path().join("profiles.toml");
+        fs::write(&profiles_path, "[profiles.core]\ngroups = [\"base\"]\n").unwrap();
+
+        let mut base_pkgs = BTreeMap::new();
+        base_pkgs.insert(
+            "musl".to_string(),
+            RepoPackage {
+                version: "1.2.6".to_string(),
+                sha256: "1".repeat(64),
+                ..Default::default()
+            },
+        );
+        let base_tree = RepoTreeManifest {
+            tree: "base".to_string(),
+            profiles: BTreeMap::new(),
+            packages: base_pkgs,
+        };
+
+        let mut overlay = BTreeMap::new();
+        overlay.insert(
+            "zlib".to_string(),
+            RepoPackage {
+                version: "1.3.2".to_string(),
+                tarball: Some(format!("objects/tgz/{}.tar.gz", "2".repeat(64))),
+                sha256: "2".repeat(64),
+                size: Some(42),
+                ..Default::default()
+            },
+        );
+
+        let result =
+            build_overlay_tree_manifest(&base_tree, &packages_dir, &profiles_path, overlay)
+                .unwrap();
+        assert_eq!(result.tree, compute_merkle_tree_hash(&result));
+        assert_eq!(result.packages["musl"].version, "1.2.6");
+        assert_eq!(result.packages["zlib"].version, "1.3.2");
+        assert_eq!(result.profiles["core"].packages, vec!["musl", "zlib"]);
     }
 }

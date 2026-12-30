@@ -1,10 +1,7 @@
+use crate::foundation::validation::is_root;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-pub fn is_root() -> bool {
-    rustix::process::geteuid().is_root()
-}
 
 pub fn build_package(package_name: &str, keep_sandbox: bool) -> Result<(), String> {
     let fstools_args = ["--pkg", package_name, "--with-deps"];
@@ -304,63 +301,6 @@ fn build_fstools_nspawn_command(
 }
 
 #[cfg(test)]
-fn build_nspawn_command(
-    sandbox_dir: &Path,
-    packages_dir: &Path,
-    builder_root: &Path,
-    builder_output_root: &Path,
-    package_name: &str,
-    keep_sandbox: bool,
-) -> Command {
-    build_fstools_nspawn_command(
-        sandbox_dir,
-        packages_dir,
-        builder_root,
-        builder_output_root,
-        &["--pkg", package_name, "--with-deps"],
-        keep_sandbox,
-    )
-}
-
-#[cfg(test)]
-fn build_group_nspawn_command(
-    sandbox_dir: &Path,
-    packages_dir: &Path,
-    builder_root: &Path,
-    builder_output_root: &Path,
-    group_name: &str,
-    keep_sandbox: bool,
-) -> Command {
-    build_fstools_nspawn_command(
-        sandbox_dir,
-        packages_dir,
-        builder_root,
-        builder_output_root,
-        &["--group", group_name],
-        keep_sandbox,
-    )
-}
-
-#[cfg(test)]
-fn build_dependents_nspawn_command(
-    sandbox_dir: &Path,
-    packages_dir: &Path,
-    builder_root: &Path,
-    builder_output_root: &Path,
-    package_name: &str,
-    keep_sandbox: bool,
-) -> Command {
-    build_fstools_nspawn_command(
-        sandbox_dir,
-        packages_dir,
-        builder_root,
-        builder_output_root,
-        &["--dependents", package_name],
-        keep_sandbox,
-    )
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -372,12 +312,12 @@ mod tests {
         let builder_output_root = Path::new("/tmp/packages_output");
         let package_name = "test-pkg";
 
-        let cmd = build_nspawn_command(
+        let cmd = build_fstools_nspawn_command(
             sandbox_dir,
             packages_dir,
             builder_root,
             builder_output_root,
-            package_name,
+            &["--pkg", package_name, "--with-deps"],
             false,
         );
 
@@ -415,12 +355,12 @@ mod tests {
         assert!(!args.contains(&"--keep-sandbox".to_string()));
 
         // Test with keep_sandbox = true
-        let cmd_keep = build_nspawn_command(
+        let cmd_keep = build_fstools_nspawn_command(
             sandbox_dir,
             packages_dir,
             builder_root,
             builder_output_root,
-            package_name,
+            &["--pkg", package_name, "--with-deps"],
             true,
         );
         let args_keep: Vec<String> = cmd_keep
@@ -438,12 +378,12 @@ mod tests {
         let builder_output_root = Path::new("/tmp/packages_output");
         let group_name = "test-group";
 
-        let cmd = build_group_nspawn_command(
+        let cmd = build_fstools_nspawn_command(
             sandbox_dir,
             packages_dir,
             builder_root,
             builder_output_root,
-            group_name,
+            &["--group", group_name],
             false,
         );
 
@@ -480,12 +420,12 @@ mod tests {
         assert!(!args.contains(&"--keep-sandbox".to_string()));
 
         // Test with keep_sandbox = true
-        let cmd_keep = build_group_nspawn_command(
+        let cmd_keep = build_fstools_nspawn_command(
             sandbox_dir,
             packages_dir,
             builder_root,
             builder_output_root,
-            group_name,
+            &["--group", group_name],
             true,
         );
         let args_keep: Vec<String> = cmd_keep
@@ -503,12 +443,12 @@ mod tests {
         let builder_output_root = Path::new("/tmp/packages_output");
         let package_name = "openssl";
 
-        let cmd = build_dependents_nspawn_command(
+        let cmd = build_fstools_nspawn_command(
             sandbox_dir,
             packages_dir,
             builder_root,
             builder_output_root,
-            package_name,
+            &["--dependents", package_name],
             false,
         );
 
@@ -526,12 +466,12 @@ mod tests {
         assert!(args.contains(&"openssl".to_string()));
         assert!(!args.contains(&"--keep-sandbox".to_string()));
 
-        let cmd_keep = build_dependents_nspawn_command(
+        let cmd_keep = build_fstools_nspawn_command(
             sandbox_dir,
             packages_dir,
             builder_root,
             builder_output_root,
-            package_name,
+            &["--dependents", package_name],
             true,
         );
         let args_keep: Vec<String> = cmd_keep
@@ -539,5 +479,133 @@ mod tests {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         assert!(args_keep.contains(&"--keep-sandbox".to_string()));
+    }
+
+    #[test]
+    fn test_escape_bind_path() {
+        assert_eq!(escape_bind_path(Path::new("/tmp/plain")), "/tmp/plain");
+        assert_eq!(
+            escape_bind_path(Path::new("/tmp/with:colon")),
+            r"/tmp/with\:colon"
+        );
+        assert_eq!(
+            escape_bind_path(Path::new(r"/tmp/with\backslash")),
+            r"/tmp/with\\backslash"
+        );
+        assert_eq!(
+            escape_bind_path(Path::new(r"/tmp/both\:here")),
+            r"/tmp/both\\\:here"
+        );
+    }
+
+    #[test]
+    fn test_build_stale_nspawn_command() {
+        let sandbox_dir = Path::new("/tmp/sandbox");
+        let packages_dir = Path::new("/tmp/packages");
+        let builder_root = Path::new("/tmp/build");
+        let builder_output_root = Path::new("/tmp/packages_output");
+
+        let cmd = build_fstools_nspawn_command(
+            sandbox_dir,
+            packages_dir,
+            builder_root,
+            builder_output_root,
+            &["--stale"],
+            false,
+        );
+
+        assert_eq!(cmd.get_program(), "systemd-nspawn");
+
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+
+        assert!(args.contains(&"/usr/bin/fstools".to_string()));
+        assert!(args.contains(&"pkg".to_string()));
+        assert!(args.contains(&"build".to_string()));
+        assert!(args.contains(&"--stale".to_string()));
+        assert!(!args.contains(&"--keep-sandbox".to_string()));
+
+        let cmd_keep = build_fstools_nspawn_command(
+            sandbox_dir,
+            packages_dir,
+            builder_root,
+            builder_output_root,
+            &["--stale"],
+            true,
+        );
+        let args_keep: Vec<String> = cmd_keep
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args_keep.contains(&"--stale".to_string()));
+        assert!(args_keep.contains(&"--keep-sandbox".to_string()));
+    }
+
+    #[test]
+    fn test_build_fstools_nspawn_command_clears_env() {
+        let cmd = build_fstools_nspawn_command(
+            Path::new("/tmp/sandbox"),
+            Path::new("/tmp/packages"),
+            Path::new("/tmp/build"),
+            Path::new("/tmp/packages_output"),
+            &["--stale"],
+            false,
+        );
+
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+
+        // Only PATH (and optionally TERM) should be present on the host nspawn process.
+        for (key, val) in &envs {
+            assert!(
+                key == "PATH" || key == "TERM",
+                "unexpected env var passed to systemd-nspawn: {key}={val:?}"
+            );
+        }
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "PATH" && v.as_deref() == Some("/usr/sbin:/usr/bin:/sbin:/bin"))
+        );
+
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.contains(&"--setenv=STRAYLIGHT_PACKAGES_ROOT=/workspace/packages".to_string())
+        );
+        assert!(args.contains(&"--setenv=STRAYLIGHT_BUILDER_ROOT=/workspace/build".to_string()));
+        assert!(args.contains(
+            &"--setenv=STRAYLIGHT_BUILDER_OUTPUT_ROOT=/workspace/packages_output".to_string()
+        ));
+        assert!(args.contains(&"--setenv=PEX_ROOT=/tmp/pex_build".to_string()));
+        assert!(args.contains(&"--setenv=PEX_EMIT_WARNINGS=false".to_string()));
+    }
+
+    #[test]
+    fn test_run_sandbox_build_non_root_rejected() {
+        if !is_root() {
+            let err = run_sandbox_build(
+                &["--stale"],
+                "stale packages",
+                "Sandbox stale build",
+                None,
+                false,
+            )
+            .expect_err("non-root run_sandbox_build should fail");
+            assert!(
+                err.contains("Unauthorized"),
+                "expected Unauthorized error, got: {err}"
+            );
+        }
     }
 }

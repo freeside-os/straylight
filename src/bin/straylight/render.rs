@@ -1,324 +1,10 @@
-#![forbid(unsafe_code)]
-
-use clap::{Args, Parser, Subcommand};
-use console::{Term, style};
-use indicatif::{ProgressBar, ProgressStyle};
+use console::style;
 use std::fmt::Write as _;
-use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use straylight::build;
-use straylight::install;
-use straylight::sync::parse_duration_secs;
-use straylight::upload::{UploadOptions, upload_packages};
-use straylight::varlink::{
-    DEFAULT_SOCKET_PATH, GenerationDiffResult, GenerationListResult, ListPackagesResult,
-    PackageChange, PruneResult, RestoreResult, SearchPackagesResult, ShowPackageResult,
-    StatusResult, SyncResult, VarlinkClient,
+use straylight::adapters::varlink::{
+    GenerationDiffResult, GenerationListResult, ListPackagesResult, PackageChange, PruneResult,
+    RestoreResult, SearchPackagesResult, ShowPackageResult, StatusResult, SyncResult,
 };
-
-#[derive(Parser, Debug)]
-#[command(
-    name = "straylight",
-    version,
-    about = "Freeside OS atomic package & system generation manager"
-)]
-struct Cli {
-    #[command(subcommand)]
-    command: Commands,
-}
-
-#[derive(Subcommand, Debug)]
-enum Commands {
-    /// Show active generation, profile, tree, and pending drift
-    Status {
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-        /// Refresh repository metadata from upstream before reporting status
-        #[arg(long)]
-        refresh: bool,
-    },
-    /// Add package(s) to desired state (/etc/freeside/packages.toml)
-    Add {
-        /// Package name(s) to add
-        #[arg(required = true)]
-        packages: Vec<String>,
-    },
-    /// Remove package(s) from desired state (/etc/freeside/packages.toml)
-    Remove {
-        /// Package name(s) to remove
-        #[arg(required = true)]
-        packages: Vec<String>,
-    },
-    /// Reconcile system generation with desired state and upstream repo tree
-    Sync {
-        /// Compute delta without modifying Btrfs or /boot
-        #[arg(short = 'n', long)]
-        dry_run: bool,
-    },
-    /// Verify installed package integrity and restore drifted packages
-    Restore {
-        /// Check integrity and report drift without modifying the system
-        #[arg(long)]
-        check: bool,
-    },
-    /// Search available packages in the repository tree
-    Search {
-        /// Search term(s) matched against package name, description, and group
-        #[arg(required = true)]
-        queries: Vec<String>,
-        /// Filter results to a specific package group
-        #[arg(long)]
-        group: Option<String>,
-        /// Force refreshing repository metadata from upstream
-        #[arg(long, conflicts_with = "offline")]
-        refresh: bool,
-        /// Use cached repository metadata only (do not contact network)
-        #[arg(long, conflicts_with = "refresh")]
-        offline: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// List installed packages in the running or specified generation
-    #[command(visible_alias = "ls")]
-    List {
-        /// Show only explicitly requested packages (apps + local overrides)
-        #[arg(long)]
-        explicit: bool,
-        /// Show only locally overridden packages
-        #[arg(long)]
-        local: bool,
-        /// Show only packages with updates available in the repository tree
-        #[arg(long)]
-        upgradable: bool,
-        /// Inspect a specific generation (name, number, genN, or hash prefix)
-        #[arg(long = "gen", value_name = "GEN")]
-        target_gen: Option<String>,
-        /// Force refreshing repository metadata from upstream
-        #[arg(long, conflicts_with = "offline")]
-        refresh: bool,
-        /// Use cached repository metadata only (do not contact network)
-        #[arg(long, conflicts_with = "refresh")]
-        offline: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show detailed metadata for an installed or available package
-    #[command(visible_alias = "info")]
-    Show {
-        /// Package name to inspect
-        package: String,
-        /// Include owned file paths (when installed)
-        #[arg(short = 'f', long)]
-        files: bool,
-        /// Inspect package as installed in a specific generation
-        #[arg(long = "gen", value_name = "GEN")]
-        target_gen: Option<String>,
-        /// Force refreshing repository metadata from upstream
-        #[arg(long, conflicts_with = "offline")]
-        refresh: bool,
-        /// Use cached repository metadata only (do not contact network)
-        #[arg(long, conflicts_with = "refresh")]
-        offline: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Inspect, compare, pin, roll back, remove, and prune system generations
-    Gen {
-        #[command(subcommand)]
-        command: GenCommands,
-    },
-    /// Local developer package building and staging commands
-    Pkg {
-        #[command(subcommand)]
-        command: PkgCommands,
-    },
-    /// Legacy alias for `straylight pkg install`
-    #[command(name = "install-pkg", hide = true)]
-    InstallPkg {
-        /// Target rootfs directory (or set STRAYLIGHT_RW_SYSTEM_ROOT)
-        #[arg(long)]
-        root: Option<PathBuf>,
-        /// Path to .tar.gz or cached <name>-<version>
-        target: String,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-enum GenCommands {
-    /// List installed system generations with sizes, dates, profiles, and orphans
-    #[command(visible_alias = "ls")]
-    List {
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show package differences between two generations (defaults to comparing against running)
-    Diff {
-        /// Source generation selector (name, number, genN, or hash prefix)
-        from: String,
-        /// Target generation selector (defaults to running generation)
-        to: Option<String>,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Set the default boot target to an older or specified generation
-    #[command(visible_alias = "activate")]
-    Rollback {
-        /// Generation selector (defaults to the previous generation)
-        #[arg(value_name = "GEN")]
-        generation: Option<String>,
-    },
-    /// Pin a generation so `straylight gen prune` and `remove` will not delete it
-    Pin {
-        /// Generation selector (name, number, genN, or hash prefix)
-        generation: String,
-    },
-    /// Unpin a previously pinned generation
-    Unpin {
-        /// Generation selector (name, number, genN, or hash prefix)
-        generation: String,
-    },
-    /// Explicitly delete one or more inactive, unpinned generations
-    #[command(visible_alias = "rm")]
-    Remove {
-        /// Generation selector(s) to remove
-        #[arg(required = true)]
-        generations: Vec<String>,
-        /// Preview deletions and freed space without modifying disk
-        #[arg(short = 'n', long)]
-        dry_run: bool,
-    },
-    /// Clean interrupted staging artifacts, orphans, old generations, and optionally tarball cache
-    Prune {
-        /// Number of inactive, unpinned rollback generations to retain
-        #[arg(long, default_value_t = 3)]
-        keep: u64,
-        /// Only prune generations beyond --keep that are also older than this duration (e.g. 14d, 4w)
-        #[arg(long, value_name = "DURATION")]
-        older_than: Option<String>,
-        /// Also remove cached tarballs not referenced in [packages.local]
-        #[arg(long)]
-        cache: bool,
-        /// Only recover interrupted transactions and clean orphans without deleting generations
-        #[arg(long)]
-        recover_only: bool,
-        /// Preview deletions and estimated freed space without modifying disk
-        #[arg(short = 'n', long)]
-        dry_run: bool,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-enum PkgCommands {
-    /// Build package(s) inside an isolated systemd-nspawn sandbox
-    Build(BuildArgs),
-    /// Differentially install a local .tar.gz package into an offline rootfs
-    Install {
-        /// Target rootfs directory (or set STRAYLIGHT_RW_SYSTEM_ROOT)
-        #[arg(long)]
-        root: Option<PathBuf>,
-        /// Path to .tar.gz or cached <name>-<version>
-        target: String,
-    },
-    /// Sign and upload one or more built packages to a PR branch on straylight-registry
-    Upload(UploadArgs),
-}
-
-#[derive(Args, Debug)]
-struct UploadArgs {
-    /// Package name(s) to upload in one batch
-    #[arg(long = "pkg", required = true, value_name = "NAME")]
-    pkgs: Vec<String>,
-    /// Target pull request number
-    #[arg(long, value_name = "N")]
-    pr: u64,
-    /// Registry base URL (or set STRAYLIGHT_REGISTRY_URL)
-    #[arg(long, value_name = "URL")]
-    registry: Option<String>,
-    /// Path to SSH Ed25519 private key for attestation signing
-    #[arg(long, value_name = "PATH")]
-    ssh_key: PathBuf,
-    /// Path to packages/ git checkout (defaults to STRAYLIGHT_PACKAGES_ROOT or ./packages)
-    #[arg(long, value_name = "DIR")]
-    packages_dir: Option<PathBuf>,
-    /// Path to built tarballs directory (defaults to STRAYLIGHT_BUILDER_OUTPUT_ROOT or ./build/packages)
-    #[arg(long, value_name = "DIR")]
-    tarballs_dir: Option<PathBuf>,
-    /// Optional explicit base tree hash (defaults to branches/main/head.toml latest_tree)
-    #[arg(long, value_name = "HASH")]
-    base_tree: Option<String>,
-}
-
-#[derive(Args, Debug)]
-#[command(group(
-    clap::ArgGroup::new("target")
-        .required(true)
-        .args(["pkg", "group", "dependents", "stale"])
-))]
-struct BuildArgs {
-    /// Build a single package
-    #[arg(long, value_name = "NAME")]
-    pkg: Option<String>,
-    /// Build all packages in a group
-    #[arg(long, value_name = "GROUP")]
-    group: Option<String>,
-    /// Build a package and its reverse dependents
-    #[arg(long, value_name = "NAME")]
-    dependents: Option<String>,
-    /// Build all stale packages
-    #[arg(long)]
-    stale: bool,
-    /// Preserve sandbox directory after build
-    #[arg(long)]
-    keep_sandbox: bool,
-}
-
-fn socket_path() -> PathBuf {
-    std::env::var("STRAYLIGHTD_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(DEFAULT_SOCKET_PATH))
-}
-
-fn run_pkg_build(args: BuildArgs) -> Result<(), String> {
-    if let Some(group) = args.group {
-        build::build_group(&group, args.keep_sandbox)?;
-        println!(
-            "{} Group build completed successfully!",
-            style("✓").green().bold()
-        );
-    } else if let Some(pkg) = args.pkg {
-        build::build_package(&pkg, args.keep_sandbox)?;
-        println!(
-            "{} Build completed successfully!",
-            style("✓").green().bold()
-        );
-    } else if let Some(dep) = args.dependents {
-        build::build_dependents(&dep, args.keep_sandbox)?;
-        println!(
-            "{} Dependents build completed successfully!",
-            style("✓").green().bold()
-        );
-    } else if args.stale {
-        build::build_stale(args.keep_sandbox)?;
-        println!(
-            "{} Stale packages build completed successfully!",
-            style("✓").green().bold()
-        );
-    }
-    Ok(())
-}
-
-fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
+use straylight::foundation::time::format_epoch_utc;
 
 fn short_hash(hash: &str) -> &str {
     match hash.char_indices().nth(12) {
@@ -343,31 +29,11 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Convert days since 1970-01-01 to (year, month, day) in the proleptic Gregorian calendar.
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    (year, m as u32, d as u32)
-}
-
-fn format_epoch_utc(epoch_secs: u64) -> String {
-    let days = (epoch_secs / 86_400) as i64;
-    let rem = epoch_secs % 86_400;
-    let hours = rem / 3600;
-    let mins = (rem % 3600) / 60;
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02} UTC",
-        year, month, day, hours, mins
-    )
+fn format_bytes_opt(bytes: Option<u64>) -> String {
+    match bytes {
+        Some(b) => format_bytes(b),
+        None => "-".to_string(),
+    }
 }
 
 fn format_relative_age(epoch_secs: u64, now_secs: u64) -> String {
@@ -398,6 +64,21 @@ fn format_timestamp(raw: &str, now_secs: u64) -> String {
     }
 }
 
+fn format_short_timestamp(raw: &str, now_secs: u64) -> String {
+    if let Ok(epoch) = raw.trim().parse::<u64>() {
+        if epoch == 0 {
+            return "-".to_string();
+        }
+        format!(
+            "{} ({})",
+            format_relative_age(epoch, now_secs),
+            &format_epoch_utc(epoch)[5..16]
+        )
+    } else {
+        raw.trim().to_string()
+    }
+}
+
 fn format_version_change(c: &PackageChange) -> String {
     match (&c.old_version, &c.new_version) {
         (Some(old), Some(new)) if old == new => format!("{} (rebuilt)", new),
@@ -417,7 +98,7 @@ fn format_pkg_list_preview(items: &[String], max_items: usize) -> String {
     }
 }
 
-fn render_sync_result(res: &SyncResult, dry_run: bool) -> String {
+pub fn render_sync_result(res: &SyncResult, dry_run: bool) -> String {
     let mut out = String::new();
     let target_meta = {
         let mut parts = Vec::new();
@@ -706,7 +387,7 @@ fn render_sync_result(res: &SyncResult, dry_run: bool) -> String {
     out
 }
 
-fn render_status(st: &StatusResult, now_secs: u64) -> String {
+pub fn render_status(st: &StatusResult, now_secs: u64) -> String {
     let mut out = String::new();
 
     let mut badges = Vec::new();
@@ -1075,51 +756,7 @@ fn render_status(st: &StatusResult, now_secs: u64) -> String {
     out
 }
 
-fn run_sync(
-    dry_run: bool,
-    add_packages: &[String],
-    remove_packages: &[String],
-) -> Result<(), String> {
-    let mut client = VarlinkClient::connect(&socket_path())?;
-    let is_tty = Term::stderr().is_term();
-
-    let mut pb: Option<ProgressBar> = None;
-
-    let res = client.sync_with_changes(dry_run, add_packages, remove_packages, |ev| {
-        if is_tty {
-            let bar = pb.get_or_insert_with(|| {
-                let bar = ProgressBar::new_spinner();
-                bar.set_style(
-                    ProgressStyle::with_template("{spinner:.cyan} [{pos}/{len}] {msg}")
-                        .unwrap_or_else(|_| ProgressStyle::default_spinner()),
-                );
-                bar.enable_steady_tick(Duration::from_millis(80));
-                bar
-            });
-            if let (Some(c), Some(t)) = (ev.current, ev.total) {
-                bar.set_length(t);
-                bar.set_position(c);
-            } else {
-                bar.set_length(0);
-            }
-            bar.set_message(format!("{}: {}", ev.phase, ev.message));
-        } else if let (Some(c), Some(t)) = (ev.current, ev.total) {
-            println!("  [{}/{}] {}: {}", c, t, ev.phase, ev.message);
-        } else {
-            println!("  {}: {}", ev.phase, ev.message);
-        }
-    });
-
-    if let Some(bar) = pb {
-        bar.finish_and_clear();
-    }
-
-    let res = res?;
-    print!("{}", render_sync_result(&res, dry_run));
-    Ok(())
-}
-
-fn render_restore_result(res: &RestoreResult) -> String {
+pub fn render_restore_result(res: &RestoreResult) -> String {
     let mut out = String::new();
     for warning in &res.warnings {
         let _ = writeln!(out, "{} {}", style("Warning:").yellow().bold(), warning);
@@ -1200,89 +837,7 @@ fn render_restore_result(res: &RestoreResult) -> String {
     out
 }
 
-fn run_restore(check: bool) -> Result<(), String> {
-    let mut client = VarlinkClient::connect(&socket_path())?;
-    let is_tty = Term::stderr().is_term();
-
-    let mut pb: Option<ProgressBar> = None;
-
-    let res = client.restore(check, |ev| {
-        if is_tty {
-            let bar = pb.get_or_insert_with(|| {
-                let bar = ProgressBar::new_spinner();
-                bar.set_style(
-                    ProgressStyle::with_template("{spinner:.cyan} [{pos}/{len}] {msg}")
-                        .unwrap_or_else(|_| ProgressStyle::default_spinner()),
-                );
-                bar.enable_steady_tick(Duration::from_millis(80));
-                bar
-            });
-            if let (Some(c), Some(t)) = (ev.current, ev.total) {
-                bar.set_length(t);
-                bar.set_position(c);
-            } else {
-                bar.set_length(0);
-            }
-            bar.set_message(format!("{}: {}", ev.phase, ev.message));
-        } else if let (Some(c), Some(t)) = (ev.current, ev.total) {
-            println!("  [{}/{}] {}: {}", c, t, ev.phase, ev.message);
-        } else {
-            println!("  {}: {}", ev.phase, ev.message);
-        }
-    });
-
-    if let Some(bar) = pb {
-        bar.finish_and_clear();
-    }
-
-    let res = res?;
-    print!("{}", render_restore_result(&res));
-    if check && !res.clean {
-        return Err(format!(
-            "Integrity check failed: {} drifted package(s) detected.",
-            res.drifted.len()
-        ));
-    }
-    Ok(())
-}
-
-fn run_status(as_json: bool, refresh: bool) -> Result<(), String> {
-    let mut client = VarlinkClient::connect(&socket_path())?;
-    let st = client.status_with_refresh(refresh)?;
-    if as_json {
-        let out = serde_json::to_string_pretty(&st)
-            .map_err(|e| format!("Failed to serialize status: {}", e))?;
-        println!("{}", out);
-        return Ok(());
-    }
-
-    print!("{}", render_status(&st, now_epoch_secs()));
-    Ok(())
-}
-
-fn format_bytes_opt(bytes: Option<u64>) -> String {
-    match bytes {
-        Some(b) => format_bytes(b),
-        None => "-".to_string(),
-    }
-}
-
-fn format_short_timestamp(raw: &str, now_secs: u64) -> String {
-    if let Ok(epoch) = raw.trim().parse::<u64>() {
-        if epoch == 0 {
-            return "-".to_string();
-        }
-        format!(
-            "{} ({})",
-            format_relative_age(epoch, now_secs),
-            &format_epoch_utc(epoch)[5..16]
-        )
-    } else {
-        raw.trim().to_string()
-    }
-}
-
-fn render_generation_list(res: &GenerationListResult, now_secs: u64) -> String {
+pub fn render_generation_list(res: &GenerationListResult, now_secs: u64) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -1486,7 +1041,7 @@ fn render_generation_list(res: &GenerationListResult, now_secs: u64) -> String {
     out
 }
 
-fn render_generation_diff(diff: &GenerationDiffResult) -> String {
+pub fn render_generation_diff(diff: &GenerationDiffResult) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -1602,7 +1157,7 @@ fn render_generation_diff(diff: &GenerationDiffResult) -> String {
     out
 }
 
-fn render_prune_result(res: &PruneResult, action_label: &str) -> String {
+pub fn render_prune_result(res: &PruneResult, action_label: &str) -> String {
     let mut out = String::new();
     let nothing = res.removed_generations.is_empty()
         && res.removed_boot_entries.is_empty()
@@ -1703,277 +1258,7 @@ fn render_prune_result(res: &PruneResult, action_label: &str) -> String {
     out
 }
 
-fn execute(cli: Cli) -> Result<(), String> {
-    match cli.command {
-        Commands::Status { json, refresh } => run_status(json, refresh),
-        Commands::Add { packages } => {
-            let mut client = VarlinkClient::connect(&socket_path())?;
-            let apps = client.add_packages(&packages)?;
-            println!(
-                "{} Added {} to desired apps.",
-                style("✓").green().bold(),
-                packages.join(", ")
-            );
-            println!("  Desired apps: {}", apps.join(", "));
-            println!("  {}", style("Run 'straylight sync' to apply.").dim());
-            Ok(())
-        }
-        Commands::Remove { packages } => {
-            let mut client = VarlinkClient::connect(&socket_path())?;
-            let apps = client.remove_packages(&packages)?;
-            println!(
-                "{} Updated desired apps (removed {}).",
-                style("✓").green().bold(),
-                packages.join(", ")
-            );
-            println!(
-                "  Desired apps: {}",
-                if apps.is_empty() {
-                    "(none)".to_string()
-                } else {
-                    apps.join(", ")
-                }
-            );
-            println!("  {}", style("Run 'straylight sync' to apply.").dim());
-            Ok(())
-        }
-        Commands::Sync { dry_run } => run_sync(dry_run, &[], &[]),
-        Commands::Restore { check } => run_restore(check),
-        Commands::Gen { command } => match command {
-            GenCommands::List { json } => {
-                let mut client = VarlinkClient::connect(&socket_path())?;
-                let res = client.list_generations()?;
-                if json {
-                    let out = serde_json::to_string_pretty(&res)
-                        .map_err(|e| format!("Failed to serialize generations: {}", e))?;
-                    println!("{}", out);
-                } else {
-                    print!("{}", render_generation_list(&res, now_epoch_secs()));
-                }
-                Ok(())
-            }
-            GenCommands::Diff { from, to, json } => {
-                let mut client = VarlinkClient::connect(&socket_path())?;
-                let diff = client.diff_generations(&from, to.as_deref())?;
-                if json {
-                    let out = serde_json::to_string_pretty(&diff)
-                        .map_err(|e| format!("Failed to serialize generation diff: {}", e))?;
-                    println!("{}", out);
-                } else {
-                    print!("{}", render_generation_diff(&diff));
-                }
-                Ok(())
-            }
-            GenCommands::Rollback { generation } => {
-                let mut client = VarlinkClient::connect(&socket_path())?;
-                let res = client.rollback_generation(generation.as_deref())?;
-                println!(
-                    "{} Default boot generation set to {} (was {}).",
-                    style("✓").green().bold(),
-                    style(&res.generation).cyan().bold(),
-                    style(&res.previous_default).dim()
-                );
-                if res.reboot_required {
-                    println!(
-                        "{}",
-                        style(format!("Reboot to activate {}.", res.generation)).bold()
-                    );
-                }
-                Ok(())
-            }
-            GenCommands::Pin { generation } => {
-                let mut client = VarlinkClient::connect(&socket_path())?;
-                let res = client.pin_generation(&generation, true)?;
-                println!(
-                    "{} Pinned generation {} (protected from prune/remove).",
-                    style("✓").green().bold(),
-                    style(&res.generation).cyan().bold()
-                );
-                Ok(())
-            }
-            GenCommands::Unpin { generation } => {
-                let mut client = VarlinkClient::connect(&socket_path())?;
-                let res = client.pin_generation(&generation, false)?;
-                println!(
-                    "{} Unpinned generation {}.",
-                    style("✓").green().bold(),
-                    style(&res.generation).cyan().bold()
-                );
-                Ok(())
-            }
-            GenCommands::Remove {
-                generations,
-                dry_run,
-            } => {
-                let mut client = VarlinkClient::connect(&socket_path())?;
-                let res = client.remove_generations(&generations, dry_run)?;
-                print!("{}", render_prune_result(&res, "Remove"));
-                Ok(())
-            }
-            GenCommands::Prune {
-                keep,
-                older_than,
-                cache,
-                recover_only,
-                dry_run,
-            } => {
-                let older_than_secs = match older_than {
-                    Some(raw) => Some(parse_duration_secs(&raw).map_err(|e| e.to_string())?),
-                    None => None,
-                };
-                let mut client = VarlinkClient::connect(&socket_path())?;
-                let res = client.prune_with_options(
-                    keep,
-                    recover_only,
-                    dry_run,
-                    older_than_secs,
-                    cache,
-                )?;
-                print!("{}", render_prune_result(&res, "Prune"));
-                Ok(())
-            }
-        },
-        Commands::Pkg { command } => match command {
-            PkgCommands::Build(args) => run_pkg_build(args),
-            PkgCommands::Install { root, target } => {
-                install::install_package_with_root(&target, root.as_deref())?;
-                println!(
-                    "{} Staged {} into rootfs.",
-                    style("✓").green().bold(),
-                    target
-                );
-                Ok(())
-            }
-            PkgCommands::Upload(args) => {
-                let registry_url = args
-                    .registry
-                    .or_else(|| std::env::var("STRAYLIGHT_REGISTRY_URL").ok())
-                    .ok_or_else(|| {
-                        "Registry URL must be passed via --registry or STRAYLIGHT_REGISTRY_URL"
-                            .to_string()
-                    })?;
-                let packages_dir = args
-                    .packages_dir
-                    .or_else(|| {
-                        std::env::var("STRAYLIGHT_PACKAGES_ROOT")
-                            .ok()
-                            .map(PathBuf::from)
-                    })
-                    .unwrap_or_else(|| PathBuf::from("packages"));
-                let tarballs_dir = args
-                    .tarballs_dir
-                    .or_else(|| {
-                        std::env::var("STRAYLIGHT_BUILDER_OUTPUT_ROOT")
-                            .ok()
-                            .map(PathBuf::from)
-                    })
-                    .unwrap_or_else(|| PathBuf::from("build/packages"));
-                let res = upload_packages(&UploadOptions {
-                    packages: args.pkgs,
-                    pr: args.pr,
-                    registry_url,
-                    ssh_key: args.ssh_key,
-                    packages_dir,
-                    tarballs_dir,
-                    base_tree: args.base_tree,
-                })
-                .map_err(|e| e.to_string())?;
-                println!(
-                    "{} Uploaded {} blob(s) to pr-{} (tree {}).",
-                    style("✓").green().bold(),
-                    res.uploaded_blobs,
-                    res.pr,
-                    res.published_tree
-                );
-                Ok(())
-            }
-        },
-        Commands::InstallPkg { root, target } => {
-            install::install_package_with_root(&target, root.as_deref())?;
-            println!(
-                "{} Staged {} into rootfs.",
-                style("✓").green().bold(),
-                target
-            );
-            Ok(())
-        }
-        Commands::Search {
-            queries,
-            group,
-            refresh,
-            offline,
-            json,
-        } => {
-            let mut client = VarlinkClient::connect(&socket_path())?;
-            let res = client.search_packages(&queries, group.as_deref(), refresh, offline)?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
-                );
-            } else {
-                print!("{}", render_search_results(&res));
-            }
-            Ok(())
-        }
-        Commands::List {
-            explicit,
-            local,
-            upgradable,
-            target_gen,
-            refresh,
-            offline,
-            json,
-        } => {
-            let mut client = VarlinkClient::connect(&socket_path())?;
-            let res = client.list_packages(
-                explicit,
-                local,
-                upgradable,
-                target_gen.as_deref(),
-                refresh,
-                offline,
-            )?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
-                );
-            } else {
-                print!("{}", render_list_packages(&res));
-            }
-            Ok(())
-        }
-        Commands::Show {
-            package,
-            files,
-            target_gen,
-            refresh,
-            offline,
-            json,
-        } => {
-            let mut client = VarlinkClient::connect(&socket_path())?;
-            let res = client.show_package(
-                &package,
-                files,
-                target_gen.as_deref(),
-                refresh,
-                offline,
-            )?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
-                );
-            } else {
-                print!("{}", render_show_package(&res));
-            }
-            Ok(())
-        }
-    }
-}
-
-fn render_search_results(res: &SearchPackagesResult) -> String {
+pub fn render_search_results(res: &SearchPackagesResult) -> String {
     let mut out = String::new();
     if let Some(warn) = &res.warning {
         let _ = writeln!(out, "{} {}", style("!").yellow().bold(), style(warn).dim());
@@ -2033,7 +1318,7 @@ fn render_search_results(res: &SearchPackagesResult) -> String {
     out
 }
 
-fn render_list_packages(res: &ListPackagesResult) -> String {
+pub fn render_list_packages(res: &ListPackagesResult) -> String {
     let mut out = String::new();
     let mut meta = Vec::new();
     if let Some(prof) = &res.profile {
@@ -2058,7 +1343,12 @@ fn render_list_packages(res: &ListPackagesResult) -> String {
         meta_str
     );
     if let Some(warn) = &res.warning {
-        let _ = writeln!(out, "  {} {}", style("!").yellow().bold(), style(warn).dim());
+        let _ = writeln!(
+            out,
+            "  {} {}",
+            style("!").yellow().bold(),
+            style(warn).dim()
+        );
     }
 
     if res.packages.is_empty() {
@@ -2137,7 +1427,7 @@ fn render_list_packages(res: &ListPackagesResult) -> String {
     out
 }
 
-fn render_show_package(res: &ShowPackageResult) -> String {
+pub fn render_show_package(res: &ShowPackageResult) -> String {
     let mut out = String::new();
     let mut badges = Vec::new();
     if res.installed {
@@ -2158,14 +1448,14 @@ fn render_show_package(res: &ShowPackageResult) -> String {
         badges.push(style("Pending remove").red().to_string());
     }
 
-    let _ = writeln!(
-        out,
-        "{}  {}",
-        style(&res.name).bold(),
-        badges.join("  ·  ")
-    );
+    let _ = writeln!(out, "{}  {}", style(&res.name).bold(), badges.join("  ·  "));
     if let Some(warn) = &res.warning {
-        let _ = writeln!(out, "  {} {}", style("!").yellow().bold(), style(warn).dim());
+        let _ = writeln!(
+            out,
+            "  {} {}",
+            style("!").yellow().bold(),
+            style(warn).dim()
+        );
     }
     let _ = writeln!(out);
 
@@ -2293,244 +1583,13 @@ fn render_show_package(res: &ShowPackageResult) -> String {
     out
 }
 
-fn main() {
-    let cli = Cli::parse();
-    if let Err(e) = execute(cli) {
-        eprintln!("{} {}", style("Error:").red().bold(), e);
-        std::process::exit(1);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_cli_parses_all_subcommands_and_aliases() {
-        assert!(matches!(
-            Cli::try_parse_from(["straylight", "status", "--json"])
-                .unwrap()
-                .command,
-            Commands::Status {
-                json: true,
-                refresh: false
-            }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["straylight", "status", "--refresh"])
-                .unwrap()
-                .command,
-            Commands::Status {
-                json: false,
-                refresh: true
-            }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["straylight", "add", "kitty", "fish"])
-                .unwrap()
-                .command,
-            Commands::Add { .. }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["straylight", "remove", "kitty"])
-                .unwrap()
-                .command,
-            Commands::Remove { .. }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["straylight", "sync", "-n"])
-                .unwrap()
-                .command,
-            Commands::Sync { dry_run: true }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["straylight", "restore"])
-                .unwrap()
-                .command,
-            Commands::Restore { check: false }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["straylight", "restore", "--check"])
-                .unwrap()
-                .command,
-            Commands::Restore { check: true }
-        ));
-        assert!(Cli::try_parse_from(["straylight", "install", "kitty"]).is_err());
-        assert!(Cli::try_parse_from(["straylight", "uninstall", "kitty"]).is_err());
-        assert!(Cli::try_parse_from(["straylight", "prune", "--keep", "2"]).is_err());
-        assert!(matches!(
-            Cli::try_parse_from(["straylight", "gen", "list", "--json"])
-                .unwrap()
-                .command,
-            Commands::Gen {
-                command: GenCommands::List { json: true }
-            }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["straylight", "gen", "ls"])
-                .unwrap()
-                .command,
-            Commands::Gen {
-                command: GenCommands::List { json: false }
-            }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["straylight", "gen", "diff", "1", "2"])
-                .unwrap()
-                .command,
-            Commands::Gen {
-                command: GenCommands::Diff { .. }
-            }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["straylight", "search", "kitty", "--group", "apps", "--offline"])
-                .unwrap()
-                .command,
-            Commands::Search { offline: true, .. }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["straylight", "ls", "--explicit", "--gen", "1"])
-                .unwrap()
-                .command,
-            Commands::List { explicit: true, .. }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["straylight", "info", "kitty", "-f"])
-                .unwrap()
-                .command,
-            Commands::Show { files: true, .. }
-        ));
-        assert!(
-            Cli::try_parse_from(["straylight", "search", "kitty", "--refresh", "--offline"])
-                .is_err()
-        );
-        assert!(matches!(
-            Cli::try_parse_from(["straylight", "gen", "rollback", "1"])
-                .unwrap()
-                .command,
-            Commands::Gen {
-                command: GenCommands::Rollback { .. }
-            }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["straylight", "gen", "pin", "2"])
-                .unwrap()
-                .command,
-            Commands::Gen {
-                command: GenCommands::Pin { .. }
-            }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["straylight", "gen", "unpin", "2"])
-                .unwrap()
-                .command,
-            Commands::Gen {
-                command: GenCommands::Unpin { .. }
-            }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["straylight", "gen", "rm", "1", "-n"])
-                .unwrap()
-                .command,
-            Commands::Gen {
-                command: GenCommands::Remove { dry_run: true, .. }
-            }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from([
-                "straylight",
-                "gen",
-                "prune",
-                "--keep",
-                "2",
-                "--older-than",
-                "14d",
-                "--cache",
-                "--dry-run",
-                "--recover-only",
-            ])
-            .unwrap()
-            .command,
-            Commands::Gen {
-                command: GenCommands::Prune {
-                    keep: 2,
-                    older_than: Some(_),
-                    cache: true,
-                    recover_only: true,
-                    dry_run: true,
-                }
-            }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from([
-                "straylight",
-                "pkg",
-                "build",
-                "--pkg",
-                "zlib",
-                "--keep-sandbox"
-            ])
-            .unwrap()
-            .command,
-            Commands::Pkg {
-                command: PkgCommands::Build(_)
-            }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from([
-                "straylight",
-                "pkg",
-                "install",
-                "--root",
-                "/mnt/sys",
-                "zlib-1.3.2"
-            ])
-            .unwrap()
-            .command,
-            Commands::Pkg {
-                command: PkgCommands::Install { .. }
-            }
-        ));
-        assert!(Cli::try_parse_from(["straylight", "build", "--stale"]).is_err());
-        assert!(matches!(
-            Cli::try_parse_from([
-                "straylight",
-                "install-pkg",
-                "--root",
-                "/mnt/sys",
-                "zlib.tar.gz"
-            ])
-            .unwrap()
-            .command,
-            Commands::InstallPkg { .. }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from([
-                "straylight",
-                "pkg",
-                "upload",
-                "--pkg",
-                "zlib",
-                "--pkg",
-                "curl",
-                "--pr",
-                "142",
-                "--registry",
-                "http://127.0.0.1:8080",
-                "--ssh-key",
-                "/tmp/id_ed25519"
-            ])
-            .unwrap()
-            .command,
-            Commands::Pkg {
-                command: PkgCommands::Upload(_)
-            }
-        ));
-        assert!(
-            Cli::try_parse_from(["straylight", "repo", "keygen", "--output-dir", "/tmp/k"])
-                .is_err()
-        );
-    }
+    use straylight::adapters::varlink::{
+        GenerationInfo, ListedPackage, OrphanReport, PendingChanges, RepoStatusInfo,
+        SearchPackageHit,
+    };
 
     #[test]
     fn test_formatting_helpers() {
@@ -2559,8 +1618,6 @@ mod tests {
 
     #[test]
     fn test_render_status_and_sync_result() {
-        use straylight::varlink::{PendingChanges, RepoStatusInfo};
-
         let st = StatusResult {
             active_subvolume: "@rootfs_1_abcd1234".to_string(),
             active_tree: "abcd1234567890".to_string(),
@@ -2667,8 +1724,6 @@ mod tests {
 
     #[test]
     fn test_render_generation_commands() {
-        use straylight::varlink::{GenerationInfo, OrphanReport};
-
         let list = GenerationListResult {
             generations: vec![
                 GenerationInfo {
@@ -2801,8 +1856,6 @@ mod tests {
 
     #[test]
     fn test_render_search_list_show() {
-        use straylight::varlink::{ListedPackage, SearchPackageHit};
-
         let search = SearchPackagesResult {
             branch: Some("main".to_string()),
             tree: Some("abcd1234".to_string()),

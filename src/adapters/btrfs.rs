@@ -1,11 +1,24 @@
-use std::collections::HashMap;
-use std::fs::{self, Permissions};
-use std::os::unix::fs::PermissionsExt;
+use crate::foundation::atomic_fs::load_toml;
+use crate::generation::ports::{PoolGenerationMeta, PoolInspection, SystemBackend};
+use crate::generation::query::{
+    read_all_manifests_from_db, read_pkg_files_from_root, read_pkg_manifest_from_db,
+};
+use crate::generation::state::InstalledState;
+use crate::package::manifest::PackageManifest;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, DirBuilder, Permissions};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::UNIX_EPOCH;
 
 pub const POOL_MOUNT_PATH: &str = "/run/straylight/pool";
+pub const POOL_RUN_DIR: &str = "/run/straylight";
 pub const STAGING_SUBVOL_NAME: &str = "@rootfs.next";
+
+static MOUNT_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountInfo {
@@ -166,6 +179,7 @@ fn run_cmd(program: &str, args: &[&str]) -> Result<String, String> {
 pub struct BtrfsPoolGuard {
     mount_path: PathBuf,
     committed: bool,
+    remove_dir_on_drop: bool,
 }
 
 impl BtrfsPoolGuard {
@@ -200,6 +214,55 @@ impl BtrfsPoolGuard {
         Ok(Self {
             mount_path: mount_path.to_path_buf(),
             committed: false,
+            remove_dir_on_drop: false,
+        })
+    }
+
+    pub fn mount_unique(device: &str, base_dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(base_dir)
+            .map_err(|e| format!("Failed to create pool parent {}: {}", base_dir.display(), e))?;
+        fs::set_permissions(base_dir, Permissions::from_mode(0o700)).map_err(|e| {
+            format!(
+                "Failed to restrict pool parent {} to 0700: {}",
+                base_dir.display(),
+                e
+            )
+        })?;
+        let pid = std::process::id();
+        let mut mount_path = None;
+        for _ in 0..64 {
+            let seq = MOUNT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = base_dir.join(format!("pool-{}-{}", pid, seq));
+            match DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => {
+                    mount_path = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "Failed to create pool mount dir {}: {}",
+                        candidate.display(),
+                        e
+                    ));
+                }
+            }
+        }
+        let mount_path = mount_path.ok_or_else(|| {
+            format!(
+                "Failed to allocate unique pool mount dir under {}",
+                base_dir.display()
+            )
+        })?;
+        let mp_str = mount_path.to_string_lossy().to_string();
+        if let Err(e) = run_cmd("mount", &["-o", "subvolid=5,nosuid,nodev", device, &mp_str]) {
+            let _ = fs::remove_dir(&mount_path);
+            return Err(e);
+        }
+        Ok(Self {
+            mount_path,
+            committed: false,
+            remove_dir_on_drop: true,
         })
     }
 
@@ -336,9 +399,209 @@ impl Drop for BtrfsPoolGuard {
             let _ = self.delete_subvolume_if_exists(STAGING_SUBVOL_NAME);
         }
         let mp_str = self.mount_path.to_string_lossy().to_string();
-        if let Err(e) = run_cmd("umount", &[&mp_str]) {
-            eprintln!("straylight: warning: failed to unmount {}: {}", mp_str, e);
+        match run_cmd("umount", &[&mp_str]) {
+            Ok(_) => {
+                if self.remove_dir_on_drop {
+                    let _ = fs::remove_dir(&self.mount_path);
+                }
+            }
+            Err(e) => {
+                eprintln!("straylight: warning: failed to unmount {}: {}", mp_str, e);
+            }
         }
+    }
+}
+
+/// Live Btrfs backend using a lazily mounted, scoped pool session so each
+/// logical operation mounts `subvolid=5` at most once.
+pub struct LiveBtrfsBackend {
+    pool_base_dir: PathBuf,
+    active_pool: Mutex<Option<BtrfsPoolGuard>>,
+}
+
+impl LiveBtrfsBackend {
+    pub fn new() -> Self {
+        Self {
+            pool_base_dir: PathBuf::from(POOL_RUN_DIR),
+            active_pool: Mutex::new(None),
+        }
+    }
+
+    fn mount_info() -> Result<(String, String), String> {
+        let content = fs::read_to_string("/proc/self/mountinfo")
+            .map_err(|e| format!("Failed to read /proc/self/mountinfo: {}", e))?;
+        let info = parse_root_mountinfo(&content)?;
+        Ok((info.device, info.subvol))
+    }
+
+    fn with_pool<T>(
+        &self,
+        f: impl FnOnce(&BtrfsPoolGuard) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut slot = self
+            .active_pool
+            .lock()
+            .map_err(|_| "Btrfs pool lock poisoned".to_string())?;
+        if slot.is_none() {
+            let (device, _) = Self::mount_info()?;
+            let guard = BtrfsPoolGuard::mount_unique(&device, &self.pool_base_dir)?;
+            *slot = Some(guard);
+        }
+        f(slot.as_ref().unwrap())
+    }
+}
+
+impl Default for LiveBtrfsBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SystemBackend for LiveBtrfsBackend {
+    fn active_subvolume(&self) -> Result<String, String> {
+        let (_, subvol) = Self::mount_info()?;
+        Ok(subvol)
+    }
+
+    fn default_subvolume(&self) -> Result<String, String> {
+        let (_, active) = Self::mount_info()?;
+        self.with_pool(|guard| Ok(guard.default_subvolume().unwrap_or(active)))
+    }
+
+    fn read_generation_state(&self, gen_name: &str) -> Result<Option<InstalledState>, String> {
+        self.with_pool(|guard| {
+            let state_path = guard
+                .path()
+                .join(gen_name)
+                .join("usr/lib/freeside/state.toml");
+            if !state_path.exists() {
+                return Ok(None);
+            }
+            load_toml(&state_path).map(Some)
+        })
+    }
+
+    fn read_generation_pkg_manifest(
+        &self,
+        gen_name: &str,
+        pkg_name: &str,
+    ) -> Result<Option<PackageManifest>, String> {
+        self.with_pool(|guard| {
+            let db_dir = guard.path().join(gen_name).join("usr/lib/freeside/db");
+            Ok(read_pkg_manifest_from_db(&db_dir, pkg_name))
+        })
+    }
+
+    fn read_generation_all_manifests(
+        &self,
+        gen_name: &str,
+    ) -> Result<BTreeMap<String, PackageManifest>, String> {
+        self.with_pool(|guard| {
+            let db_dir = guard.path().join(gen_name).join("usr/lib/freeside/db");
+            Ok(read_all_manifests_from_db(&db_dir))
+        })
+    }
+
+    fn read_generation_pkg_files(
+        &self,
+        gen_name: &str,
+        pkg_name: &str,
+    ) -> Result<Option<(Vec<String>, u64)>, String> {
+        self.with_pool(|guard| {
+            let gen_root = guard.path().join(gen_name);
+            Ok(read_pkg_files_from_root(&gen_root, pkg_name))
+        })
+    }
+
+    fn list_generations(&self) -> Result<Vec<String>, String> {
+        self.with_pool(|guard| {
+            let subs = guard.list_subvolumes()?;
+            Ok(subs
+                .into_iter()
+                .filter(|s| is_top_level_generation(s))
+                .collect())
+        })
+    }
+
+    fn inspect_pool(&self) -> Result<PoolInspection, String> {
+        self.with_pool(|guard| {
+            let all_subvols = guard.list_subvolumes_with_ids()?;
+            let has_staging = all_subvols
+                .iter()
+                .any(|(_, name)| name == STAGING_SUBVOL_NAME);
+            let gen_subvols: Vec<(u64, String)> = all_subvols
+                .into_iter()
+                .filter(|(_, name)| is_top_level_generation(name))
+                .collect();
+            let sizes = guard.subvolume_sizes(&gen_subvols);
+            let mut generations = Vec::with_capacity(gen_subvols.len());
+            for (_, name) in gen_subvols {
+                let subvol_path = guard.path().join(&name);
+                let state_path = subvol_path.join("usr/lib/freeside/state.toml");
+                let state = if state_path.exists() {
+                    load_toml(&state_path).ok()
+                } else {
+                    None
+                };
+                let created_at = fs::metadata(&subvol_path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs());
+                let (total_bytes, exclusive_bytes) = match sizes.get(&name) {
+                    Some(&(t, e)) => (Some(t), Some(e)),
+                    None => (None, None),
+                };
+                generations.push(PoolGenerationMeta {
+                    name,
+                    state,
+                    created_at,
+                    total_bytes,
+                    exclusive_bytes,
+                });
+            }
+            Ok(PoolInspection {
+                generations,
+                has_staging,
+            })
+        })
+    }
+
+    fn set_default_generation(&mut self, name: &str) -> Result<(), String> {
+        self.with_pool(|guard| guard.set_default_subvolume(name))
+    }
+
+    fn stage_next_generation(&mut self, active_subvol: &str) -> Result<PathBuf, String> {
+        self.with_pool(|guard| guard.create_staging_snapshot(active_subvol))
+    }
+
+    fn commit_generation(&mut self, next_name: &str) -> Result<(), String> {
+        let mut slot = self
+            .active_pool
+            .lock()
+            .map_err(|_| "Btrfs pool lock poisoned".to_string())?;
+        let mut pool = slot
+            .take()
+            .ok_or_else(|| "Btrfs pool not mounted during commit".to_string())?;
+        pool.commit_staging(next_name)
+    }
+
+    fn cleanup_staging(&mut self) -> Result<Vec<String>, String> {
+        let mut cleaned = Vec::new();
+        self.with_pool(|guard| {
+            if guard.delete_subvolume_if_exists(STAGING_SUBVOL_NAME)? {
+                cleaned.push(STAGING_SUBVOL_NAME.to_string());
+            }
+            Ok(())
+        })?;
+        Ok(cleaned)
+    }
+
+    fn delete_generation(&mut self, name: &str) -> Result<(), String> {
+        self.with_pool(|guard| {
+            guard.delete_subvolume_if_exists(name)?;
+            Ok(())
+        })
     }
 }
 

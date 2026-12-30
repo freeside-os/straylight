@@ -1,9 +1,9 @@
-use crate::error::StraylightError;
-use crate::install::validate_pkg_name;
-use crate::schema::PrAttestation;
-use std::fs::{self, DirBuilder};
-use std::io::{Read, Write};
-use std::os::unix::fs::DirBuilderExt;
+use crate::foundation::atomic_fs::ScopedTempDir;
+use crate::foundation::error::StraylightError;
+use crate::foundation::validation::validate_pkg_name;
+use crate::repository::model::PrAttestation;
+use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -72,42 +72,8 @@ pub fn parse_and_validate_attestation(raw: &[u8]) -> Result<PrAttestation, Stray
     Ok(att)
 }
 
-struct ScopedTempDir(std::path::PathBuf);
-
-impl ScopedTempDir {
-    fn new() -> Result<Self, StraylightError> {
-        let mut bytes = [0u8; 16];
-        let mut rng = fs::File::open("/dev/urandom").map_err(|e| {
-            StraylightError::TransactionFailed(format!("Failed opening /dev/urandom: {}", e))
-        })?;
-        rng.read_exact(&mut bytes).map_err(|e| {
-            StraylightError::TransactionFailed(format!("Failed reading /dev/urandom: {}", e))
-        })?;
-        let mut hex = String::with_capacity(32);
-        for b in bytes {
-            use std::fmt::Write;
-            let _ = write!(&mut hex, "{:02x}", b);
-        }
-        let dir = std::env::temp_dir().join(format!("straylight-att-{}", hex));
-        DirBuilder::new().mode(0o700).create(&dir).map_err(|e| {
-            StraylightError::TransactionFailed(format!("Failed creating temp dir: {}", e))
-        })?;
-        Ok(Self(dir))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for ScopedTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 pub fn sign_attestation_bytes(raw: &[u8], ssh_key_path: &Path) -> Result<String, StraylightError> {
-    let tmp = ScopedTempDir::new()?;
+    let tmp = ScopedTempDir::new_with_prefix("straylight-att")?;
     let payload_path = tmp.path().join("attestation.toml");
     fs::write(&payload_path, raw).map_err(|e| {
         StraylightError::TransactionFailed(format!("Failed writing temp attestation: {}", e))
@@ -147,7 +113,7 @@ pub fn verify_attestation_bytes(
         )));
     }
 
-    let tmp = ScopedTempDir::new()?;
+    let tmp = ScopedTempDir::new_with_prefix("straylight-att")?;
     let sig_path = tmp.path().join("attestation.toml.sig");
     fs::write(&sig_path, sig.as_bytes()).map_err(|e| {
         StraylightError::TransactionFailed(format!("Failed writing temp sig: {}", e))
@@ -221,7 +187,7 @@ pub fn verify_attestation_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::AttestedPackage;
+    use crate::repository::model::AttestedPackage;
     use std::collections::BTreeMap;
 
     #[test]

@@ -1,10 +1,12 @@
-use crate::attestation::{ATTESTATION_SCHEMA_V1, sign_attestation_bytes};
-use crate::error::StraylightError;
-use crate::install::{compute_sha256_of_file, validate_pkg_name};
-use crate::repo_publish::{
+use crate::foundation::crypto::compute_sha256_of_file;
+use crate::foundation::error::StraylightError;
+use crate::foundation::validation::{is_loopback_http, validate_pkg_name};
+use crate::package::manifest::PackageManifest;
+use crate::repository::attestation::{ATTESTATION_SCHEMA_V1, sign_attestation_bytes};
+use crate::repository::model::{AttestedPackage, HeadManifest, PrAttestation};
+use crate::repository::publish::{
     compute_recipe_sha256, find_package_tarball_any_build, read_tarball_manifest_and_provenance,
 };
-use crate::schema::{AttestedPackage, HeadManifest, PackageManifest, PrAttestation};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -144,14 +146,11 @@ fn validate_put_url(put_url: &str, registry_url: &str) -> Result<(), StraylightE
     if put_url.starts_with("https://") {
         return Ok(());
     }
+    if is_loopback_http(put_url) {
+        return Ok(());
+    }
     if let Some(rest) = put_url.strip_prefix("http://") {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        let is_loopback = authority.starts_with("127.0.0.1")
-            || authority.starts_with("localhost")
-            || authority.starts_with("[::1]");
-        if is_loopback {
-            return Ok(());
-        }
         if let Some(reg_rest) = registry_url.strip_prefix("http://") {
             let reg_auth = reg_rest.split(['/', '?', '#']).next().unwrap_or("");
             if !reg_auth.is_empty() && authority == reg_auth {
@@ -350,4 +349,187 @@ pub fn upload_packages(opts: &UploadOptions) -> Result<UploadResult, StraylightE
         uploaded_blobs,
         published_tree: pub_resp.tree_hash,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    fn git(repo: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn init_pkg_repo(root: &Path, pkg: &str, version: &str) -> PathBuf {
+        let pkgs_dir = root.join("packages");
+        let pkg_dir = pkgs_dir.join(pkg);
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("package.manifest"),
+            format!(
+                "[package]\nname = \"{}\"\nversion = \"{}\"\ngroup = \"base\"\ndependencies = []\n",
+                pkg, version
+            ),
+        )
+        .unwrap();
+        fs::write(pkg_dir.join("package.justfile"), "build:\n    true\n").unwrap();
+        git(&pkgs_dir, &["init", "-b", "main"]);
+        git(&pkgs_dir, &["config", "user.name", "Test"]);
+        git(&pkgs_dir, &["config", "user.email", "test@freeside.os"]);
+        git(&pkgs_dir, &["add", "."]);
+        git(&pkgs_dir, &["commit", "--no-gpg-sign", "-m", "init"]);
+        pkgs_dir
+    }
+
+    fn write_tarball(dest: &Path, name: &str, version: &str, recipe_sha: Option<&str>) {
+        let f = fs::File::create(dest).unwrap();
+        let enc = GzEncoder::new(f, Compression::fast());
+        let mut tb = tar::Builder::new(enc);
+
+        let manifest = format!(
+            "[package]\nname = \"{}\"\nversion = \"{}\"\ndependencies = []\n",
+            name, version
+        );
+        let mut h = tar::Header::new_gnu();
+        h.set_size(manifest.len() as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        tb.append_data(&mut h, "meta/package.manifest", manifest.as_bytes())
+            .unwrap();
+
+        if let Some(rsha) = recipe_sha {
+            let build_toml = format!(
+                "pkg = \"{}\"\nversion = \"{}\"\nrecipe_sha256 = \"{}\"\n\n[deps]\n",
+                name, version, rsha
+            );
+            let mut hb = tar::Header::new_gnu();
+            hb.set_size(build_toml.len() as u64);
+            hb.set_mode(0o644);
+            hb.set_cksum();
+            tb.append_data(&mut hb, "meta/build.toml", build_toml.as_bytes())
+                .unwrap();
+        }
+        tb.finish().unwrap();
+    }
+
+    fn base_opts(packages_dir: PathBuf, tarballs_dir: PathBuf) -> UploadOptions {
+        UploadOptions {
+            packages: vec!["zlib".to_string()],
+            pr: 1,
+            registry_url: "https://registry.freeside.os".to_string(),
+            ssh_key: packages_dir.join("missing_key"),
+            packages_dir,
+            tarballs_dir,
+            base_tree: Some("deadbeef".to_string()),
+        }
+    }
+
+    #[test]
+    fn test_validate_put_url_accepts_trusted_and_rejects_spoofed_origins() {
+        let reg = "http://registry.internal:8080";
+        assert!(validate_put_url("https://storage.example.com/blob.tar.gz", reg).is_ok());
+        assert!(validate_put_url("http://127.0.0.1:8080/_incoming/a.tar.gz", reg).is_ok());
+        assert!(validate_put_url("http://localhost:9000/_incoming/a.tar.gz", reg).is_ok());
+        assert!(validate_put_url("http://[::1]:8080/_incoming/a.tar.gz", reg).is_ok());
+        assert!(validate_put_url("http://registry.internal:8080/_incoming/a.tar.gz", reg).is_ok());
+
+        for bad in [
+            "http://localhost.evil.tld/_incoming/a.tar.gz",
+            "http://127.0.0.1.nip.io/_incoming/a.tar.gz",
+            "http://localhost@evil.tld/_incoming/a.tar.gz",
+            "http://evil.example.com/_incoming/a.tar.gz",
+            "http://registry.internal:9999/_incoming/a.tar.gz",
+        ] {
+            assert!(
+                matches!(
+                    validate_put_url(bad, reg),
+                    Err(StraylightError::InvalidInput(_))
+                ),
+                "expected rejection for {}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn test_upload_packages_rejects_invalid_batch_args() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkgs_dir = tmp.path().join("packages");
+        let tb_dir = tmp.path().join("tarballs");
+
+        let mut opts = base_opts(pkgs_dir.clone(), tb_dir.clone());
+        opts.pr = 0;
+        assert!(matches!(
+            upload_packages(&opts),
+            Err(StraylightError::InvalidInput(_))
+        ));
+
+        let mut opts = base_opts(pkgs_dir.clone(), tb_dir.clone());
+        opts.packages.clear();
+        assert!(matches!(
+            upload_packages(&opts),
+            Err(StraylightError::InvalidInput(_))
+        ));
+
+        let mut opts = base_opts(pkgs_dir, tb_dir);
+        opts.packages = vec!["zlib".to_string(), "zlib".to_string()];
+        assert!(matches!(
+            upload_packages(&opts),
+            Err(StraylightError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn test_upload_packages_rejects_dirty_git_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkgs_dir = init_pkg_repo(tmp.path(), "zlib", "1.3.1");
+        let tb_dir = tmp.path().join("tarballs");
+        fs::create_dir_all(&tb_dir).unwrap();
+
+        fs::write(
+            pkgs_dir.join("zlib/package.justfile"),
+            "build:\n    false\n",
+        )
+        .unwrap();
+
+        let opts = base_opts(pkgs_dir, tb_dir);
+        assert!(matches!(
+            upload_packages(&opts),
+            Err(StraylightError::InvalidInput(msg)) if msg.contains("uncommitted changes")
+        ));
+    }
+
+    #[test]
+    fn test_upload_packages_rejects_missing_build_toml_and_stale_recipe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkgs_dir = init_pkg_repo(tmp.path(), "zlib", "1.3.1");
+        let tb_dir = tmp.path().join("tarballs");
+        fs::create_dir_all(&tb_dir).unwrap();
+
+        let tb_path = tb_dir.join("zlib-1.3.1-1.tar.gz");
+        write_tarball(&tb_path, "zlib", "1.3.1", None);
+        let opts = base_opts(pkgs_dir.clone(), tb_dir.clone());
+        assert!(matches!(
+            upload_packages(&opts),
+            Err(StraylightError::InvalidInput(msg)) if msg.contains("missing meta/build.toml")
+        ));
+
+        write_tarball(&tb_path, "zlib", "1.3.1", Some("0".repeat(64).as_str()));
+        assert!(matches!(
+            upload_packages(&opts),
+            Err(StraylightError::Integrity(msg)) if msg.contains("stale")
+        ));
+    }
 }

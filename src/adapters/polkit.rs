@@ -1,4 +1,4 @@
-use crate::error::StraylightError;
+use crate::foundation::error::StraylightError;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::net::sockopt::socket_peercred;
 use rustix::process::{PidfdFlags, pidfd_open};

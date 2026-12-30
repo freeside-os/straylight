@@ -1,6 +1,10 @@
-use crate::error::StraylightError;
-use crate::install::{compute_sha256_of_file, create_unique_temp_file};
-use crate::schema::{HeadManifest, RepoEntry, RepoTreeManifest};
+use crate::foundation::atomic_fs::create_unique_temp_file;
+use crate::foundation::crypto::{compute_sha256_of_file, decode_hex_bytes};
+use crate::foundation::error::StraylightError;
+use crate::foundation::validation::is_loopback_http;
+pub use crate::foundation::validation::validate_branch_name;
+pub use crate::repository::model::compute_merkle_tree_hash;
+use crate::repository::model::{HeadManifest, RepoEntry, RepoTreeManifest};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -11,24 +15,6 @@ use std::time::Duration;
 pub const DOMAIN_HEAD_V1: &[u8] = b"freeside-head-v1\n";
 pub const DOMAIN_TREE_V1: &[u8] = b"freeside-tree-v1\n";
 const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
-
-pub fn validate_branch_name(branch: &str) -> Result<(), StraylightError> {
-    if branch.is_empty()
-        || branch.starts_with('/')
-        || branch.ends_with('/')
-        || branch.contains("..")
-        || branch.split('/').any(|seg| seg.is_empty())
-        || !branch
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
-    {
-        return Err(StraylightError::InvalidInput(format!(
-            "Invalid repository branch name '{}'",
-            branch
-        )));
-    }
-    Ok(())
-}
 
 #[derive(Debug, Clone)]
 pub struct RepoSecurityPolicy {
@@ -70,52 +56,6 @@ impl RepoSecurityPolicy {
     }
 }
 
-fn is_loopback_http(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return false;
-    }
-    if let Some(after_v6) = authority.strip_prefix("[::1]") {
-        return after_v6.is_empty()
-            || after_v6
-                .strip_prefix(':')
-                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
-    }
-    let (host, port) = match authority.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (authority, None),
-    };
-    if host != "127.0.0.1" && host != "localhost" {
-        return false;
-    }
-    match port {
-        Some(p) => !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()),
-        None => true,
-    }
-}
-
-fn decode_hex_bytes<const N: usize>(hex_str: &str) -> Result<[u8; N], StraylightError> {
-    let trimmed = hex_str.trim();
-    if trimmed.len() != N * 2 {
-        return Err(StraylightError::Integrity(format!(
-            "Expected {} hex chars, got {}",
-            N * 2,
-            trimmed.len()
-        )));
-    }
-    let mut out = [0u8; N];
-    for (i, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let s = std::str::from_utf8(chunk)
-            .map_err(|_| StraylightError::Integrity("Invalid UTF-8 in hex string".to_string()))?;
-        out[i] = u8::from_str_radix(s, 16)
-            .map_err(|_| StraylightError::Integrity("Invalid hex digit".to_string()))?;
-    }
-    Ok(out)
-}
-
 pub fn verify_manifest_signature_with_domain(
     domain: &[u8],
     payload: &[u8],
@@ -141,17 +81,6 @@ pub fn verify_manifest_signature_with_domain(
     Err(StraylightError::Integrity(
         "Manifest Ed25519 signature verification failed against all trusted keys".to_string(),
     ))
-}
-
-pub fn verify_manifest_signature(
-    payload: &[u8],
-    sig_hex: &str,
-    public_key_hex: &str,
-) -> Result<(), StraylightError> {
-    let pk_bytes = decode_hex_bytes::<32>(public_key_hex)?;
-    let vk = VerifyingKey::from_bytes(&pk_bytes)
-        .map_err(|e| StraylightError::Integrity(format!("Invalid Ed25519 public key: {}", e)))?;
-    verify_manifest_signature_with_domain(b"", payload, sig_hex, &[vk])
 }
 
 fn load_trusted_keys(policy: &RepoSecurityPolicy) -> Result<Vec<VerifyingKey>, StraylightError> {
@@ -198,44 +127,6 @@ fn load_trusted_keys(policy: &RepoSecurityPolicy) -> Result<Vec<VerifyingKey>, S
         }
     }
     Ok(keys)
-}
-
-pub fn compute_merkle_tree_hash(manifest: &RepoTreeManifest) -> String {
-    let mut leaves: Vec<String> = Vec::with_capacity(manifest.packages.len());
-    for (pkg_name, rec) in &manifest.packages {
-        let leaf_payload = format!("pkg:{}:{}:{}", pkg_name, rec.version, rec.sha256);
-        leaves.push(format!("{:x}", Sha256::digest(leaf_payload.as_bytes())));
-    }
-
-    let packages_root = if leaves.is_empty() {
-        format!("{:x}", Sha256::digest(b""))
-    } else {
-        let mut level = leaves;
-        while level.len() > 1 {
-            if level.len() % 2 == 1 {
-                level.push(level.last().unwrap().clone());
-            }
-            let mut next_level = Vec::with_capacity(level.len() / 2);
-            for pair in level.as_chunks::<2>().0 {
-                let combined = format!("{}:{}", pair[0], pair[1]);
-                next_level.push(format!("{:x}", Sha256::digest(combined.as_bytes())));
-            }
-            level = next_level;
-        }
-        level.into_iter().next().unwrap()
-    };
-
-    let mut profile_hasher = Sha256::new();
-    for (profile_name, pdef) in &manifest.profiles {
-        let mut sorted_pkgs = pdef.packages.clone();
-        sorted_pkgs.sort();
-        let line = format!("profile:{}:{}\n", profile_name, sorted_pkgs.join(","));
-        profile_hasher.update(line.as_bytes());
-    }
-    let profiles_hash = format!("{:x}", profile_hasher.finalize());
-
-    let tree_payload = format!("tree:{}:{}", profiles_hash, packages_root);
-    format!("{:x}", Sha256::digest(tree_payload.as_bytes()))
 }
 
 pub struct RepoClient {
@@ -499,15 +390,22 @@ mod tests {
     #[test]
     fn test_ed25519_manifest_signature_verification() {
         let sk = SigningKey::from_bytes(&[7u8; 32]);
-        let pk_hex = to_hex(sk.verifying_key().as_bytes());
+        let vk = sk.verifying_key();
         let payload = b"channel = \"stable\"\nlatest_tree = \"abcd1234\"\n";
-        let sig = sk.sign(payload);
+        let mut msg = Vec::from(DOMAIN_HEAD_V1);
+        msg.extend_from_slice(payload);
+        let sig = sk.sign(&msg);
         let sig_hex = to_hex(&sig.to_bytes());
 
-        assert!(verify_manifest_signature(payload, &sig_hex, &pk_hex).is_ok());
+        assert!(
+            verify_manifest_signature_with_domain(DOMAIN_HEAD_V1, payload, &sig_hex, &[vk]).is_ok()
+        );
 
         let tampered = b"channel = \"stable\"\nlatest_tree = \"evil9999\"\n";
-        assert!(verify_manifest_signature(tampered, &sig_hex, &pk_hex).is_err());
+        assert!(
+            verify_manifest_signature_with_domain(DOMAIN_HEAD_V1, tampered, &sig_hex, &[vk])
+                .is_err()
+        );
     }
 
     #[test]

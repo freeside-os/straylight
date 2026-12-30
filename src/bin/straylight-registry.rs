@@ -5,10 +5,12 @@ use console::style;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use straylight::attestation::verify_attestation_bytes;
-use straylight::registry::{LocalDirStorage, LocalGitPrVerifier, RegistryConfig, serve_blocking};
-use straylight::repo_publish::{
+use straylight::repository::attestation::verify_attestation_bytes;
+use straylight::repository::publish::{
     GenerateRepoOptions, generate_ed25519_keypair, generate_repo, sign_repo_dir,
+};
+use straylight::repository::registry::{
+    LocalDirStorage, LocalGitPrVerifier, RegistryConfig, serve_blocking,
 };
 
 #[derive(Parser, Debug)]

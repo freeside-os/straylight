@@ -1,4 +1,4 @@
-use crate::build::is_root;
+use crate::foundation::validation::{is_root, sanitize_rel_path};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::fs;
@@ -114,7 +114,7 @@ pub fn load_triggers(staging_root: &Path) -> Result<Vec<TriggerDef>, String> {
             ));
         }
         if let Some(ref d) = parsed.trigger.for_each_dir {
-            let clean = crate::install::sanitize_rel_path(d)?;
+            let clean = sanitize_rel_path(d)?;
             if clean.is_empty() {
                 return Err(format!(
                     "Trigger '{}' has empty for_each_dir",
@@ -134,7 +134,7 @@ fn expand_trigger_invocations(
     let Some(ref rel_dir) = trig.for_each_dir else {
         return Ok(vec![trig.exec.clone()]);
     };
-    let clean_rel = crate::install::sanitize_rel_path(rel_dir)?;
+    let clean_rel = sanitize_rel_path(rel_dir)?;
     let target_dir = staging_root.join(&clean_rel);
     if !target_dir.is_dir() {
         return Ok(Vec::new());
