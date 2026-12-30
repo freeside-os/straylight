@@ -1469,13 +1469,14 @@ mod tests {
 
         // Enable auto_prune with keep = 1 and pin gen0 so only gen1 is pruned
         write_toml_atomic(
-            &paths.straylightd_toml,
-            &crate::generation::state::StraylightdConfig {
+            &paths.straylight_toml,
+            &crate::generation::state::StraylightConfig {
                 prune: crate::generation::state::PruneConfig {
                     keep: 1,
                     auto_prune: true,
                     clean_cache: false,
                 },
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1491,22 +1492,23 @@ mod tests {
         assert_eq!(dry_named.generation_name.as_deref(), Some("stable"));
         assert!(engine.load_gen_names().is_empty());
 
-        // Malformed straylightd.toml fails fast before mutating anything
-        fs::write(&paths.straylightd_toml, b"[prune\nbroken").unwrap();
+        // Malformed straylight.toml fails fast before mutating anything
+        fs::write(&paths.straylight_toml, b"[prune\nbroken").unwrap();
         let cfg_err = engine
             .sync_with_options(false, &[], &[], None, |_| {})
             .unwrap_err();
         assert!(matches!(cfg_err, StraylightError::TransactionFailed(_)));
 
-        // Restore valid straylightd.toml with auto_prune = true, keep = 1
+        // Restore valid straylight.toml with auto_prune = true, keep = 1
         write_toml_atomic(
-            &paths.straylightd_toml,
-            &crate::generation::state::StraylightdConfig {
+            &paths.straylight_toml,
+            &crate::generation::state::StraylightConfig {
                 prune: crate::generation::state::PruneConfig {
                     keep: 1,
                     auto_prune: true,
                     clean_cache: false,
                 },
+                ..Default::default()
             },
         )
         .unwrap();

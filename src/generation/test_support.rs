@@ -50,7 +50,7 @@ pub fn make_test_paths(dir: &Path, state_toml: PathBuf) -> SyncPaths {
         repo_state_toml: dir.join("var/lib/freeside/repo-state.toml"),
         pinned_gens_toml: dir.join("var/lib/freeside/pinned-generations.toml"),
         gen_names_toml: dir.join("var/lib/freeside/generation-names.toml"),
-        straylightd_toml: dir.join("etc/freeside/straylightd.toml"),
+        straylight_toml: dir.join("etc/freeside/straylight.toml"),
         boot_uki_dir: dir.join("boot/EFI/freeside"),
         boot_entries_dir: dir.join("boot/loader/entries"),
         lock_file: dir.join("run/straylight/sync.lock"),

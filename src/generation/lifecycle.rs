@@ -18,7 +18,7 @@ use crate::generation::query::non_empty_opt;
 use crate::generation::recovery::{clean_tmp_files_in_dir, count_tmp_files_in_dir};
 use crate::generation::state::{
     DesiredConfig, GenerationNames, InstalledState, PinnedGenerations, RepoCheckState,
-    StraylightdConfig,
+    StraylightConfig,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -124,8 +124,8 @@ fn collect_boot_entry_sizes(
 }
 
 impl<B: SystemBackend> SyncEngine<B> {
-    pub fn load_daemon_config(&self) -> Result<StraylightdConfig, StraylightError> {
-        load_toml_or_default(&self.paths.straylightd_toml)
+    pub fn load_daemon_config(&self) -> Result<StraylightConfig, StraylightError> {
+        load_toml_or_default(&self.paths.straylight_toml)
             .map_err(StraylightError::TransactionFailed)
     }
 
@@ -1228,7 +1228,7 @@ mod tests {
 
         let mut engine = SyncEngine::new(paths.clone(), backend);
 
-        // No straylightd.toml -> default keep = 2 (keeps gen3, gen2 + running gen4; removes gen1, gen0)
+        // No straylight.toml -> default keep = 2 (keeps gen3, gen2 + running gen4; removes gen1, gen0)
         let dry_default = engine
             .prune_with_options(None, false, true, None, false)
             .unwrap();
@@ -1237,15 +1237,16 @@ mod tests {
             vec!["@rootfs_1_aaaaaaaa".to_string(), "@rootfs_gen0".to_string(),]
         );
 
-        // Configure keep = 1 in straylightd.toml
+        // Configure keep = 1 in straylight.toml
         write_toml_atomic(
-            &paths.straylightd_toml,
-            &StraylightdConfig {
+            &paths.straylight_toml,
+            &StraylightConfig {
                 prune: crate::generation::state::PruneConfig {
                     keep: 1,
                     auto_prune: false,
                     clean_cache: false,
                 },
+                ..Default::default()
             },
         )
         .unwrap();

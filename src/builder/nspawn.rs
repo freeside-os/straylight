@@ -1,9 +1,15 @@
+use crate::builder::sandbox::{SandboxOptions, assemble_sandbox_from_packages};
+use crate::foundation::config::SandboxMode;
 use crate::foundation::validation::is_root;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub fn build_package(package_name: &str, keep_sandbox: bool) -> Result<(), String> {
+pub fn build_package(
+    package_name: &str,
+    keep_sandbox: bool,
+    sandbox_opts: &SandboxOptions,
+) -> Result<(), String> {
     let fstools_args = ["--pkg", package_name, "--with-deps"];
     run_sandbox_build(
         &fstools_args,
@@ -11,10 +17,15 @@ pub fn build_package(package_name: &str, keep_sandbox: bool) -> Result<(), Strin
         "Sandbox package build",
         Some(package_name),
         keep_sandbox,
+        sandbox_opts,
     )
 }
 
-pub fn build_group(group_name: &str, keep_sandbox: bool) -> Result<(), String> {
+pub fn build_group(
+    group_name: &str,
+    keep_sandbox: bool,
+    sandbox_opts: &SandboxOptions,
+) -> Result<(), String> {
     let fstools_args = ["--group", group_name];
     run_sandbox_build(
         &fstools_args,
@@ -22,10 +33,15 @@ pub fn build_group(group_name: &str, keep_sandbox: bool) -> Result<(), String> {
         "Sandbox group build",
         None,
         keep_sandbox,
+        sandbox_opts,
     )
 }
 
-pub fn build_dependents(package_name: &str, keep_sandbox: bool) -> Result<(), String> {
+pub fn build_dependents(
+    package_name: &str,
+    keep_sandbox: bool,
+    sandbox_opts: &SandboxOptions,
+) -> Result<(), String> {
     let fstools_args = ["--dependents", package_name];
     run_sandbox_build(
         &fstools_args,
@@ -33,10 +49,11 @@ pub fn build_dependents(package_name: &str, keep_sandbox: bool) -> Result<(), St
         "Sandbox dependents build",
         None,
         keep_sandbox,
+        sandbox_opts,
     )
 }
 
-pub fn build_stale(keep_sandbox: bool) -> Result<(), String> {
+pub fn build_stale(keep_sandbox: bool, sandbox_opts: &SandboxOptions) -> Result<(), String> {
     let fstools_args = ["--stale"];
     run_sandbox_build(
         &fstools_args,
@@ -44,6 +61,7 @@ pub fn build_stale(keep_sandbox: bool) -> Result<(), String> {
         "Sandbox stale build",
         None,
         keep_sandbox,
+        sandbox_opts,
     )
 }
 
@@ -53,6 +71,7 @@ fn run_sandbox_build(
     error_prefix: &str,
     force_rebuild_pkg: Option<&str>,
     keep_sandbox: bool,
+    sandbox_opts: &SandboxOptions,
 ) -> Result<(), String> {
     // Phase 0: Check privileges and environments
     if !is_root() {
@@ -87,37 +106,52 @@ fn run_sandbox_build(
                 )
             })?;
         }
-        if sandbox_tarball.exists() {
-            println!(
-                "Sandbox directory not found. Extracting from {:?}...",
-                sandbox_tarball
-            );
-            fs::create_dir_all(&sandbox_dir).map_err(|e| {
-                format!(
-                    "Failed to create sandbox directory {:?}: {}",
-                    sandbox_dir, e
-                )
-            })?;
-            let status = Command::new("tar")
-                .arg("-xzf")
-                .arg(&sandbox_tarball)
-                .arg("-C")
-                .arg(&sandbox_dir)
-                .status()
-                .map_err(|e| format!("Failed to extract sandbox tarball: {}", e))?;
-            if !status.success() {
-                return Err(format!(
-                    "Failed to extract sandbox tarball (exit code: {:?})",
-                    status.code()
-                ));
+        match sandbox_opts.mode {
+            SandboxMode::Tarball => {
+                if sandbox_tarball.exists() {
+                    println!(
+                        "Sandbox directory not found. Extracting from {:?}...",
+                        sandbox_tarball
+                    );
+                    fs::create_dir_all(&sandbox_dir).map_err(|e| {
+                        format!(
+                            "Failed to create sandbox directory {:?}: {}",
+                            sandbox_dir, e
+                        )
+                    })?;
+                    let status = Command::new("tar")
+                        .arg("-xzf")
+                        .arg(&sandbox_tarball)
+                        .arg("-C")
+                        .arg(&sandbox_dir)
+                        .status()
+                        .map_err(|e| format!("Failed to extract sandbox tarball: {}", e))?;
+                    if !status.success() {
+                        let _ = fs::remove_dir_all(&sandbox_dir);
+                        return Err(format!(
+                            "Failed to extract sandbox tarball (exit code: {:?})",
+                            status.code()
+                        ));
+                    }
+                    println!("Sandbox extracted successfully to {:?}", sandbox_dir);
+                } else {
+                    return Err(format!(
+                        "Builder sandbox tarball not found at {:?} (sandbox mode is 'tarball').\n\
+                         Run 'rig build sandbox' first, or switch to 'packages' mode in freeside.toml / /etc/freeside/straylight.toml.",
+                        sandbox_tarball
+                    ));
+                }
             }
-            println!("Sandbox extracted successfully to {:?}", sandbox_dir);
-        } else {
-            return Err(format!(
-                "Builder sandbox not found. Expected sandbox at {:?} or tarball at {:?}.\n\
-                 Run 'just build-sandbox' in the bootstrap/ directory first.",
-                sandbox_dir, sandbox_tarball
-            ));
+            SandboxMode::Packages => {
+                assemble_sandbox_from_packages(
+                    &packages_dir,
+                    &builder_output_root,
+                    &builder_root,
+                    &sandbox_dir,
+                    sandbox_opts,
+                    None,
+                )?;
+            }
         }
     }
 
@@ -600,6 +634,7 @@ mod tests {
                 "Sandbox stale build",
                 None,
                 false,
+                &SandboxOptions::default(),
             )
             .expect_err("non-root run_sandbox_build should fail");
             assert!(

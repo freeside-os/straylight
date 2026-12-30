@@ -43,9 +43,17 @@ pub struct FilesManifest {
     pub files: Vec<FileRecord>,
 }
 
+#[derive(Debug, Serialize, Deserialize, Default, Clone)]
+pub struct PackageBuildMeta {
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct PackageManifest {
     pub package: PackageMeta,
+    #[serde(default)]
+    pub build: PackageBuildMeta,
     #[serde(default)]
     pub sources: Vec<PackageSourceEntry>,
 }

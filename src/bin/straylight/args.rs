@@ -198,7 +198,7 @@ pub enum GenCommands {
     },
     /// Clean interrupted staging artifacts, orphans, old generations, and optionally tarball cache
     Prune {
-        /// Number of inactive, unpinned rollback generations to retain (defaults to /etc/freeside/straylightd.toml or 2)
+        /// Number of inactive, unpinned rollback generations to retain (defaults to /etc/freeside/straylight.toml or 2)
         #[arg(long)]
         keep: Option<u64>,
         /// Only prune generations beyond --keep that are also older than this duration (e.g. 14d, 4w)
@@ -279,6 +279,33 @@ pub struct BuildArgs {
     /// Preserve sandbox directory after build
     #[arg(long)]
     pub keep_sandbox: bool,
+    /// Sandbox assembly mode: 'tarball' or 'packages' (defaults to /etc/freeside/straylight.toml or 'tarball')
+    #[arg(long, value_name = "MODE")]
+    pub sandbox_mode: Option<straylight::foundation::config::SandboxMode>,
+    /// Pull missing base/builder tarballs from remote repo into cache in 'packages' mode
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
+    pub fetch_missing: Option<bool>,
+    /// Remote binary repository URL used when --fetch-missing is enabled
+    #[arg(long, value_name = "URL")]
+    pub repo_url: Option<String>,
+    /// Repository branch used when --fetch-missing is enabled
+    #[arg(long, value_name = "BRANCH")]
+    pub branch: Option<String>,
+    /// Cache directory for fetched sandbox package tarballs
+    #[arg(long, value_name = "DIR")]
+    pub cache_dir: Option<PathBuf>,
+    /// Trusted hex Ed25519 public key for verifying remote repository manifests
+    #[arg(long, value_name = "HEX")]
+    pub public_key: Option<String>,
+    /// Directory containing trusted *.pub Ed25519 keys for remote verification
+    #[arg(long, value_name = "DIR")]
+    pub keys_dir: Option<PathBuf>,
+    /// Allow unsigned remote repository manifests (dev/testing only)
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
+    pub allow_unsigned: Option<bool>,
+    /// Allow non-HTTPS remote repository URLs (dev/testing only)
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
+    pub allow_insecure_http: Option<bool>,
 }
 
 #[cfg(test)]
@@ -558,6 +585,73 @@ mod tests {
         assert!(
             Cli::try_parse_from(["straylight", "repo", "keygen", "--output-dir", "/tmp/k"])
                 .is_err()
+        );
+        let parsed = Cli::try_parse_from([
+            "straylight",
+            "pkg",
+            "build",
+            "--pkg",
+            "zlib",
+            "--sandbox-mode",
+            "packages",
+            "--fetch-missing",
+            "--repo-url",
+            "https://repo.freeside.os",
+            "--branch",
+            "main",
+            "--cache-dir",
+            "/tmp/cache",
+        ])
+        .unwrap();
+        match parsed.command {
+            Commands::Pkg {
+                command: PkgCommands::Build(b),
+            } => {
+                assert_eq!(
+                    b.sandbox_mode,
+                    Some(straylight::foundation::config::SandboxMode::Packages)
+                );
+                assert_eq!(b.fetch_missing, Some(true));
+                assert_eq!(b.repo_url.as_deref(), Some("https://repo.freeside.os"));
+                assert_eq!(b.branch.as_deref(), Some("main"));
+                assert_eq!(b.cache_dir, Some(PathBuf::from("/tmp/cache")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let parsed_false = Cli::try_parse_from([
+            "straylight",
+            "pkg",
+            "build",
+            "--pkg",
+            "zlib",
+            "--sandbox-mode",
+            "tarball",
+            "--fetch-missing=false",
+        ])
+        .unwrap();
+        match parsed_false.command {
+            Commands::Pkg {
+                command: PkgCommands::Build(b),
+            } => {
+                assert_eq!(
+                    b.sandbox_mode,
+                    Some(straylight::foundation::config::SandboxMode::Tarball)
+                );
+                assert_eq!(b.fetch_missing, Some(false));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "straylight",
+                "pkg",
+                "build",
+                "--pkg",
+                "zlib",
+                "--sandbox-mode",
+                "auto"
+            ])
+            .is_err()
         );
     }
 }

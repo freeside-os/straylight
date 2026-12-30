@@ -47,7 +47,7 @@ straylight gen prune [--keep N] [--older-than DUR] [--cache] [--recover-only] [-
 
 ### Local Developer Packaging (`straylight pkg`)
 ```bash
-straylight pkg build --pkg <name>                # Build package in isolated systemd-nspawn sandbox
+straylight pkg build --pkg <name> [--sandbox-mode tarball|packages] [--fetch-missing]
 straylight pkg build --group <group>             # Build all packages in a group
 straylight pkg build --stale                     # Rebuild stale packages
 straylight pkg install <tarball|name-ver>        # Single-pass differential install into STRAYLIGHT_RW_SYSTEM_ROOT
@@ -70,6 +70,7 @@ straylight-registry serve --storage-dir <dir> --packages-repo <dir> --signing-ke
 * [polkit/org.freeside.straylight.policy](polkit/org.freeside.straylight.policy) — Polkit actions `org.freeside.straylight.sync`, `org.freeside.straylight.manage-packages`, & `org.freeside.straylight.prune`
 * [polkit/10-straylight.rules](polkit/10-straylight.rules) — Polkit rule granting `wheel` group passwordless access to `org.freeside.straylight.*` actions
 * [repos.toml](repos.toml) — Default upstream repository config (`/etc/freeside/repos.toml`, lowerdir `/usr/share/freeside/etc/freeside/repos.toml`)
+* [straylight.toml](straylight.toml) — Default Straylight config (`/etc/freeside/straylight.toml`, lowerdir `/usr/share/freeside/etc/freeside/straylight.toml`) for `[prune]` and `[sandbox]`
 
 ## Build & Test
 

@@ -1,0 +1,18 @@
+# Freeside OS Straylight Configuration
+# Default template installed to /usr/share/freeside/etc/freeside/straylight.toml.
+# Edit /etc/freeside/straylight.toml to override locally.
+
+[prune]
+# Number of inactive, unpinned rollback generations to retain.
+keep = 2
+# Automatically prune old generations after `straylight sync`.
+auto_prune = false
+# Also remove unreferenced cached package tarballs when auto-pruning.
+clean_cache = false
+
+[sandbox]
+# Sandbox assembly mode for `straylight pkg build`: "tarball" | "packages".
+mode = "tarball"
+# When mode = "packages", download missing base/builder tarballs from the
+# configured repository into the package cache instead of failing on local miss.
+fetch_missing = false

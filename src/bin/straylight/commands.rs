@@ -65,23 +65,36 @@ where
 }
 
 fn run_pkg_build(args: BuildArgs) -> Result<(), String> {
+    let overrides = builder::SandboxOverrides {
+        mode: args.sandbox_mode,
+        fetch_missing: args.fetch_missing,
+        repo_url: args.repo_url,
+        branch: args.branch,
+        cache_dir: args.cache_dir,
+        public_key: args.public_key,
+        keys_dir: args.keys_dir,
+        allow_unsigned: args.allow_unsigned,
+        allow_insecure_http: args.allow_insecure_http,
+    };
+    let sandbox_opts = builder::SandboxOptions::load_with_cli(&overrides)?;
+
     if let Some(group) = args.group {
-        builder::build_group(&group, args.keep_sandbox)?;
+        builder::build_group(&group, args.keep_sandbox, &sandbox_opts)?;
         println!(
             "{} Group build completed successfully!",
             theme::green_bold("✓")
         );
     } else if let Some(pkg) = args.pkg {
-        builder::build_package(&pkg, args.keep_sandbox)?;
+        builder::build_package(&pkg, args.keep_sandbox, &sandbox_opts)?;
         println!("{} Build completed successfully!", theme::green_bold("✓"));
     } else if let Some(dep) = args.dependents {
-        builder::build_dependents(&dep, args.keep_sandbox)?;
+        builder::build_dependents(&dep, args.keep_sandbox, &sandbox_opts)?;
         println!(
             "{} Dependents build completed successfully!",
             theme::green_bold("✓")
         );
     } else if args.stale {
-        builder::build_stale(args.keep_sandbox)?;
+        builder::build_stale(args.keep_sandbox, &sandbox_opts)?;
         println!(
             "{} Stale packages build completed successfully!",
             theme::green_bold("✓")
