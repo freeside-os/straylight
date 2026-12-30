@@ -107,6 +107,44 @@ pub struct PinnedGenerations {
     pub generations: Vec<String>,
 }
 
+pub const DEFAULT_PRUNE_KEEP: usize = 2;
+
+fn default_prune_keep() -> usize {
+    DEFAULT_PRUNE_KEEP
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct PruneConfig {
+    #[serde(default = "default_prune_keep")]
+    pub keep: usize,
+    #[serde(default)]
+    pub auto_prune: bool,
+    #[serde(default)]
+    pub clean_cache: bool,
+}
+
+impl Default for PruneConfig {
+    fn default() -> Self {
+        Self {
+            keep: DEFAULT_PRUNE_KEEP,
+            auto_prune: false,
+            clean_cache: false,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct StraylightdConfig {
+    #[serde(default)]
+    pub prune: PruneConfig,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct GenerationNames {
+    #[serde(default)]
+    pub names: BTreeMap<String, String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,5 +175,32 @@ mod tests {
         assert_eq!(loaded.system.branch.as_deref(), Some("pr-42"));
         assert_eq!(loaded.system.tree.as_deref(), Some("abc123"));
         assert_eq!(loaded.packages.apps, vec!["kitty"]);
+    }
+
+    #[test]
+    fn test_straylightd_config_defaults_and_roundtrip() {
+        let empty: StraylightdConfig = toml::from_str("").unwrap();
+        assert_eq!(empty.prune.keep, DEFAULT_PRUNE_KEEP);
+        assert_eq!(empty.prune.keep, 2);
+        assert!(!empty.prune.auto_prune);
+        assert!(!empty.prune.clean_cache);
+
+        let partial: StraylightdConfig = toml::from_str("[prune]\nauto_prune = true\n").unwrap();
+        assert_eq!(partial.prune.keep, 2);
+        assert!(partial.prune.auto_prune);
+        assert!(!partial.prune.clean_cache);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("etc/freeside/straylightd.toml");
+        let full = StraylightdConfig {
+            prune: PruneConfig {
+                keep: 4,
+                auto_prune: true,
+                clean_cache: true,
+            },
+        };
+        write_toml_atomic(&path, &full).unwrap();
+        let loaded: StraylightdConfig = load_toml(&path).unwrap();
+        assert_eq!(loaded, full);
     }
 }

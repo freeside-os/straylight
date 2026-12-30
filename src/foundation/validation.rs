@@ -64,6 +64,38 @@ pub fn validate_tree_hash(hash: &str) -> Result<(), StraylightError> {
     Ok(())
 }
 
+pub fn validate_generation_name(raw: &str) -> Result<String, StraylightError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(StraylightError::InvalidInput(
+            "Generation name cannot be empty".to_string(),
+        ));
+    }
+    if trimmed.len() > 64 {
+        return Err(StraylightError::InvalidInput(format!(
+            "Generation name '{}' exceeds 64 characters",
+            trimmed
+        )));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(StraylightError::InvalidInput(
+            "Generation name cannot contain control characters".to_string(),
+        ));
+    }
+    if trimmed.starts_with("@rootfs")
+        || trimmed.parse::<u64>().is_ok()
+        || trimmed
+            .strip_prefix("gen")
+            .is_some_and(|rest| !rest.is_empty() && rest.parse::<u64>().is_ok())
+    {
+        return Err(StraylightError::InvalidInput(format!(
+            "Generation name '{}' cannot resemble a generation number or subvolume ID",
+            trimmed
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 pub fn sanitize_rel_path(path: &str) -> Result<String, String> {
     if path.chars().any(|c| c.is_control()) {
         return Err(format!("Path contains control character: {:?}", path));
@@ -157,5 +189,22 @@ mod tests {
         assert!(!is_loopback_http("http://127.0.0.1.nip.io/repo"));
         assert!(!is_loopback_http("http://localhost@evil.tld/repo"));
         assert!(!is_loopback_http("https://127.0.0.1:8000"));
+    }
+
+    #[test]
+    fn test_validate_generation_name() {
+        assert_eq!(validate_generation_name("  stable  ").unwrap(), "stable");
+        assert_eq!(
+            validate_generation_name("pre-upgrade-2026").unwrap(),
+            "pre-upgrade-2026"
+        );
+        assert!(validate_generation_name("").is_err());
+        assert!(validate_generation_name("   ").is_err());
+        assert!(validate_generation_name(&"a".repeat(65)).is_err());
+        assert!(validate_generation_name("bad\nname").is_err());
+        assert!(validate_generation_name("bad\0name").is_err());
+        assert!(validate_generation_name("42").is_err());
+        assert!(validate_generation_name("gen3").is_err());
+        assert!(validate_generation_name("@rootfs_1_abcd").is_err());
     }
 }

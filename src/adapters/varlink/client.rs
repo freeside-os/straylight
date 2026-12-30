@@ -4,8 +4,8 @@ use super::framing::{
 };
 use super::types::{
     GenerationDiffResult, GenerationListResult, HelloInfo, ListPackagesResult, LocalImportResult,
-    PinResult, ProgressEvent, PruneResult, RestoreResult, RollbackResult, SearchPackagesResult,
-    ShowPackageResult, StatusResult, SyncResult,
+    NameResult, PinResult, ProgressEvent, PruneResult, RestoreResult, RollbackResult,
+    SearchPackagesResult, ShowPackageResult, StatusResult, SyncResult,
 };
 use std::io::BufReader;
 use std::os::fd::BorrowedFd;
@@ -121,6 +121,17 @@ impl VarlinkClient {
         dry_run: bool,
         add_packages: &[String],
         remove_packages: &[String],
+        on_progress: F,
+    ) -> Result<SyncResult, String> {
+        self.sync_with_options(dry_run, add_packages, remove_packages, None, on_progress)
+    }
+
+    pub fn sync_with_options<F: FnMut(ProgressEvent)>(
+        &mut self,
+        dry_run: bool,
+        add_packages: &[String],
+        remove_packages: &[String],
+        name: Option<&str>,
         mut on_progress: F,
     ) -> Result<SyncResult, String> {
         let req = VarlinkRequest {
@@ -129,6 +140,7 @@ impl VarlinkClient {
                 "dry_run": dry_run,
                 "add_packages": add_packages,
                 "remove_packages": remove_packages,
+                "name": name,
             }),
             more: true,
             oneway: false,
@@ -205,12 +217,12 @@ impl VarlinkClient {
     }
 
     pub fn prune(&mut self, keep: u64, recover_only: bool) -> Result<PruneResult, String> {
-        self.prune_with_options(keep, recover_only, false, None, false)
+        self.prune_with_options(Some(keep), recover_only, false, None, false)
     }
 
     pub fn prune_with_options(
         &mut self,
-        keep: u64,
+        keep: Option<u64>,
         recover_only: bool,
         dry_run: bool,
         older_than_secs: Option<u64>,
@@ -258,6 +270,19 @@ impl VarlinkClient {
         )?;
         let res_val = val.get("result").cloned().unwrap_or(val);
         serde_json::from_value(res_val).map_err(|e| format!("Invalid PinResult: {}", e))
+    }
+
+    pub fn name_generation(
+        &mut self,
+        generation: &str,
+        name: Option<&str>,
+    ) -> Result<NameResult, String> {
+        let val = self.call_raw(
+            "org.freeside.straylight.NameGeneration",
+            serde_json::json!({ "generation": generation, "name": name }),
+        )?;
+        let res_val = val.get("result").cloned().unwrap_or(val);
+        serde_json::from_value(res_val).map_err(|e| format!("Invalid NameResult: {}", e))
     }
 
     pub fn remove_generations(
@@ -476,6 +501,8 @@ mod tests {
                             download_bytes: 0,
                             download_packages: 0,
                             cached_packages: 0,
+                            generation_name: None,
+                            auto_pruned: None,
                         }
                     }),
                     false,
@@ -509,6 +536,7 @@ mod tests {
             "method ListGenerations(",
             "method DiffGenerations(",
             "method PinGeneration(",
+            "method NameGeneration(",
             "method RemoveGenerations(",
             "method RollbackGeneration(",
             "method SearchPackages(",
@@ -603,6 +631,7 @@ mod tests {
                 serde_json::json!({
                     "status": StatusResult {
                         active_subvolume: "@rootfs_gen0".to_string(),
+                        active_label: None,
                         active_tree: "t0".to_string(),
                         active_profile: "core".to_string(),
                         desired_profile: "core".to_string(),
@@ -610,6 +639,7 @@ mod tests {
                         desired_apps: vec![],
                         drift_detected: false,
                         pending_subvolume: None,
+                        pending_label: None,
                         pending_tree: None,
                         pending_profile: None,
                         reboot_required: false,

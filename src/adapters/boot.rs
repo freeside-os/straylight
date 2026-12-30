@@ -1,4 +1,4 @@
-use crate::foundation::atomic_fs::{check_disk_space, create_unique_temp_file};
+use crate::foundation::atomic_fs::{check_disk_space, create_unique_temp_file, write_atomic_bytes};
 use crate::foundation::error::StraylightError;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
@@ -40,8 +40,8 @@ pub fn read_base_cmdline(rootfs: &Path) -> String {
     }
 }
 
-pub fn format_loader_entry(gen_name: &str, uki_filename: &str, base_cmdline: &str) -> String {
-    let (title, version) = if gen_name == "@rootfs_gen0" {
+pub fn format_loader_title(gen_name: &str, label: Option<&str>) -> (String, String) {
+    let (base_title, version) = if gen_name == "@rootfs_gen0" {
         ("Freeside OS (Generation 0)".to_string(), "0".to_string())
     } else if let Some(rest) = gen_name.strip_prefix("@rootfs_")
         && let Some((num, hash)) = rest.split_once('_')
@@ -53,6 +53,20 @@ pub fn format_loader_entry(gen_name: &str, uki_filename: &str, base_cmdline: &st
     } else {
         (format!("Freeside OS ({})", gen_name), "0".to_string())
     };
+    let title = match label.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(lbl) => format!("{} [{}]", base_title, lbl),
+        None => base_title,
+    };
+    (title, version)
+}
+
+pub fn format_loader_entry_with_label(
+    gen_name: &str,
+    uki_filename: &str,
+    base_cmdline: &str,
+    label: Option<&str>,
+) -> String {
+    let (title, version) = format_loader_title(gen_name, label);
     let normalized = normalize_base_cmdline(base_cmdline);
     let options = if normalized.is_empty() {
         format!("rootflags=subvol={}", gen_name)
@@ -63,6 +77,53 @@ pub fn format_loader_entry(gen_name: &str, uki_filename: &str, base_cmdline: &st
         "title      {}\nversion    {}\nsort-key   freeside\nefi        /EFI/freeside/{}\noptions    {}\n",
         title, version, uki_filename, options
     )
+}
+
+pub fn format_loader_entry(gen_name: &str, uki_filename: &str, base_cmdline: &str) -> String {
+    format_loader_entry_with_label(gen_name, uki_filename, base_cmdline, None)
+}
+
+pub fn update_loader_entry_title(
+    boot_entries_dir: &Path,
+    gen_name: &str,
+    label: Option<&str>,
+) -> Result<bool, StraylightError> {
+    let entries = scan_boot_entries(boot_entries_dir);
+    let Some((fname, _)) = entries.get(gen_name) else {
+        return Ok(false);
+    };
+    let entry_path = boot_entries_dir.join(fname);
+    let content = fs::read_to_string(&entry_path).map_err(|e| {
+        StraylightError::TransactionFailed(format!(
+            "Failed to read boot entry {}: {}",
+            entry_path.display(),
+            e
+        ))
+    })?;
+    let (new_title, _) = format_loader_title(gen_name, label);
+    let title_line = format!("title      {}", new_title);
+    let mut replaced = false;
+    let mut lines: Vec<String> = Vec::new();
+    for line in content.lines() {
+        let is_title = line
+            .trim_start()
+            .strip_prefix("title")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+        if is_title && !replaced {
+            lines.push(title_line.clone());
+            replaced = true;
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if !replaced {
+        lines.insert(0, title_line);
+    }
+    let mut updated = lines.join("\n");
+    updated.push('\n');
+    write_atomic_bytes(&entry_path, updated.as_bytes())
+        .map_err(StraylightError::TransactionFailed)?;
+    Ok(true)
 }
 
 pub fn find_uki_in_rootfs(rootfs: &Path) -> Option<PathBuf> {
@@ -278,5 +339,38 @@ mod tests {
             "options    {} rootflags=subvol=@rootfs_gen0\n",
             DEFAULT_KERNEL_CMDLINE
         )));
+    }
+
+    #[test]
+    fn test_format_loader_entry_with_label_and_update_title() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entries_dir = tmp.path().join("entries");
+        fs::create_dir_all(&entries_dir).unwrap();
+
+        let body = format_loader_entry_with_label(
+            "@rootfs_1_abcd1234",
+            "uki-7.1.3.efi",
+            DEFAULT_KERNEL_CMDLINE,
+            Some("stable"),
+        );
+        assert!(body.starts_with("title      Freeside OS (Generation 1 - abcd1234) [stable]\n"));
+        let entry_path = entries_dir.join("freeside-1-abcd1234.conf");
+        fs::write(&entry_path, &body).unwrap();
+
+        assert!(
+            update_loader_entry_title(&entries_dir, "@rootfs_1_abcd1234", Some("known-good"))
+                .unwrap()
+        );
+        let updated = fs::read_to_string(&entry_path).unwrap();
+        assert!(
+            updated.starts_with("title      Freeside OS (Generation 1 - abcd1234) [known-good]\n")
+        );
+        assert!(updated.contains("efi        /EFI/freeside/uki-7.1.3.efi"));
+
+        assert!(update_loader_entry_title(&entries_dir, "@rootfs_1_abcd1234", None).unwrap());
+        let cleared = fs::read_to_string(&entry_path).unwrap();
+        assert!(cleared.starts_with("title      Freeside OS (Generation 1 - abcd1234)\n"));
+
+        assert!(!update_loader_entry_title(&entries_dir, "@rootfs_99_missing", Some("x")).unwrap());
     }
 }

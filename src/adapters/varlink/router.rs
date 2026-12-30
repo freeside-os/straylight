@@ -147,11 +147,15 @@ const ROUTES: &[Route] = &[
             }
         },
         details: |params| {
-            let keep = params.get("keep").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
+            let keep = params
+                .get("keep")
+                .and_then(|v| v.as_u64())
+                .map(|k| k.to_string())
+                .unwrap_or_else(|| "config".to_string());
             let recover_only = param_bool(params, "recover_only", false);
             let clean_cache = param_bool(params, "clean_cache", false);
             let mut details = HashMap::new();
-            details.insert("keep", keep.to_string());
+            details.insert("keep", keep);
             details.insert("recover_only", recover_only.to_string());
             details.insert("clean_cache", clean_cache.to_string());
             details
@@ -187,6 +191,24 @@ const ROUTES: &[Route] = &[
             details
         },
         handler: handle_pin_generation,
+    },
+    Route {
+        method: "org.freeside.straylight.NameGeneration",
+        policy: |_| {
+            (
+                AuthPolicy::Action("org.freeside.straylight.prune"),
+                Concurrency::Exclusive,
+            )
+        },
+        details: |params| {
+            let generation = param_str(params, "generation", "");
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let mut details = HashMap::new();
+            details.insert("generation", generation.to_string());
+            details.insert("name", sanitize_log_field(name));
+            details
+        },
+        handler: handle_name_generation,
     },
     Route {
         method: "org.freeside.straylight.RemoveGenerations",
@@ -404,6 +426,7 @@ fn handle_hello(ctx: &mut RouteContext<'_>) -> RouteOutcome {
             "gen-list".to_string(),
             "gen-diff".to_string(),
             "gen-pin".to_string(),
+            "gen-name".to_string(),
             "gen-remove".to_string(),
             "gen-rollback".to_string(),
             "import-local".to_string(),
@@ -442,9 +465,10 @@ fn handle_sync(ctx: &mut RouteContext<'_>) -> RouteOutcome {
     let dry_run = param_bool(&ctx.req.parameters, "dry_run", false);
     let add_pkgs = param_strings(&ctx.req.parameters, "add_packages");
     let remove_pkgs = param_strings(&ctx.req.parameters, "remove_packages");
+    let name = ctx.req.parameters.get("name").and_then(|v| v.as_str());
     let stream_events = ctx.req.more && !ctx.req.oneway;
     let mut engine = system_engine();
-    let res = engine.sync_with_changes(dry_run, &add_pkgs, &remove_pkgs, |ev| {
+    let res = engine.sync_with_options(dry_run, &add_pkgs, &remove_pkgs, name, |ev| {
         if stream_events {
             let _ = write_message(
                 ctx.stream,
@@ -484,7 +508,7 @@ fn handle_prune(ctx: &mut RouteContext<'_>) -> RouteOutcome {
         .parameters
         .get("keep")
         .and_then(|v| v.as_u64())
-        .unwrap_or(3) as usize;
+        .map(|k| k as usize);
     let recover_only = param_bool(&ctx.req.parameters, "recover_only", false);
     let dry_run = param_bool(&ctx.req.parameters, "dry_run", false);
     let older_than_secs = ctx
@@ -517,6 +541,13 @@ fn handle_pin_generation(ctx: &mut RouteContext<'_>) -> RouteOutcome {
     let generation = param_str(&ctx.req.parameters, "generation", "");
     let pinned = param_bool(&ctx.req.parameters, "pinned", true);
     let res = system_engine().set_generation_pinned(generation, pinned);
+    send_engine_result(ctx, res, |r| serde_json::json!({ "result": r }))
+}
+
+fn handle_name_generation(ctx: &mut RouteContext<'_>) -> RouteOutcome {
+    let generation = param_str(&ctx.req.parameters, "generation", "");
+    let name = ctx.req.parameters.get("name").and_then(|v| v.as_str());
+    let res = system_engine().set_generation_name(generation, name);
     send_engine_result(ctx, res, |r| serde_json::json!({ "result": r }))
 }
 
@@ -802,6 +833,7 @@ mod tests {
             serde_json::from_value(reply.parameters.unwrap().get("info").unwrap().clone()).unwrap();
         assert_eq!(info.protocol_version, PROTOCOL_VERSION);
         assert!(info.capabilities.iter().any(|c| c == "restore"));
+        assert!(info.capabilities.iter().any(|c| c == "gen-name"));
 
         let (bad_reply, bad_keep_open) = call_once(
             VarlinkRequest {

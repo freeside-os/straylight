@@ -3,7 +3,7 @@ use crate::adapters::btrfs::parse_generation_number;
 use crate::adapters::varlink::{PackageChange, PruneResult, SyncResult};
 use crate::foundation::error::StraylightError;
 use crate::foundation::validation::validate_pkg_name;
-use crate::generation::lifecycle::resolve_generation_selector;
+use crate::generation::lifecycle::resolve_generation_selector_with_names;
 use crate::generation::ports::PoolInspection;
 use crate::generation::query::non_empty_opt;
 use crate::generation::state::{DesiredConfig, InstalledState};
@@ -92,6 +92,8 @@ impl SyncPlan {
                 download_bytes: 0,
                 download_packages: 0,
                 cached_packages: 0,
+                generation_name: None,
+                auto_pruned: None,
             };
         }
         SyncResult {
@@ -114,6 +116,8 @@ impl SyncPlan {
             download_bytes: self.download_bytes,
             download_packages: self.download_packages,
             cached_packages: self.cached_packages,
+            generation_name: None,
+            auto_pruned: None,
         }
     }
 }
@@ -590,6 +594,7 @@ pub struct RemovePlanInputs<'a> {
     pub active: &'a str,
     pub default_subvol: &'a str,
     pub pinned: &'a BTreeSet<String>,
+    pub names: &'a BTreeMap<String, String>,
     pub selectors: &'a [String],
     pub boot_entries: &'a BTreeMap<String, (String, Option<String>)>,
     pub boot_entry_sizes: &'a HashMap<String, u64>,
@@ -612,7 +617,7 @@ pub fn plan_remove(inputs: RemovePlanInputs<'_>) -> Result<PrunePlan, Straylight
 
     let mut targets = BTreeSet::new();
     for sel in inputs.selectors {
-        let name = resolve_generation_selector(&all_names, sel)?;
+        let name = resolve_generation_selector_with_names(&all_names, inputs.names, sel)?;
         if name == inputs.active {
             return Err(StraylightError::InvalidInput(format!(
                 "Cannot remove currently running generation '{}'",
@@ -623,12 +628,6 @@ pub fn plan_remove(inputs: RemovePlanInputs<'_>) -> Result<PrunePlan, Straylight
             return Err(StraylightError::InvalidInput(format!(
                 "Cannot remove default/pending boot generation '{}'",
                 name
-            )));
-        }
-        if inputs.pinned.contains(&name) {
-            return Err(StraylightError::InvalidInput(format!(
-                "Generation '{}' is pinned; run 'straylight gen unpin {}' first",
-                name, name
             )));
         }
         targets.insert(name);
@@ -897,19 +896,21 @@ mod tests {
         assert_eq!(prune_plan.generations_to_remove, vec!["@rootfs_1_aaaaaaaa"]);
         assert_eq!(prune_plan.generations_freed_bytes, 300);
 
-        // Removing pinned gen0 must fail
-        let err = plan_remove(RemovePlanInputs {
+        let names = BTreeMap::new();
+        // Explicit removal of a pinned generation is allowed (while prune still skips it)
+        let rm_plan = plan_remove(RemovePlanInputs {
             pool: &pool,
             active: "@rootfs_2_bbbbbbbb",
             default_subvol: "@rootfs_2_bbbbbbbb",
             pinned: &pinned,
+            names: &names,
             selectors: &["0".to_string()],
             boot_entries: &boot_entries,
             boot_entry_sizes: &boot_entry_sizes,
             uki_sizes: &uki_sizes,
         })
-        .unwrap_err();
-        assert!(matches!(err, StraylightError::InvalidInput(_)));
+        .unwrap();
+        assert_eq!(rm_plan.generations_to_remove, vec!["@rootfs_gen0"]);
     }
 
     #[test]

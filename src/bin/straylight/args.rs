@@ -40,6 +40,9 @@ pub enum Commands {
         /// Compute delta without modifying Btrfs or /boot
         #[arg(short = 'n', long)]
         dry_run: bool,
+        /// Assign a human-readable name to the new generation
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
     },
     /// Verify installed package integrity and restore drifted packages
     Restore {
@@ -158,7 +161,7 @@ pub enum GenCommands {
         #[arg(value_name = "GEN")]
         generation: Option<String>,
     },
-    /// Pin a generation so `straylight gen prune` and `remove` will not delete it
+    /// Pin a generation so `straylight gen prune` will not delete it
     Pin {
         /// Generation selector (name, number, genN, or hash prefix)
         generation: String,
@@ -168,7 +171,22 @@ pub enum GenCommands {
         /// Generation selector (name, number, genN, or hash prefix)
         generation: String,
     },
-    /// Explicitly delete one or more inactive, unpinned generations
+    /// Assign or clear a human-readable name for a generation
+    Name {
+        /// Generation selector (name, number, genN, or hash prefix)
+        generation: String,
+        /// Human-readable label for the generation
+        #[arg(
+            value_name = "NAME",
+            required_unless_present = "clear",
+            conflicts_with = "clear"
+        )]
+        name: Option<String>,
+        /// Clear the generation's name
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Explicitly delete one or more inactive generations (including pinned ones)
     #[command(visible_alias = "rm")]
     Remove {
         /// Generation selector(s) to remove
@@ -180,9 +198,9 @@ pub enum GenCommands {
     },
     /// Clean interrupted staging artifacts, orphans, old generations, and optionally tarball cache
     Prune {
-        /// Number of inactive, unpinned rollback generations to retain
-        #[arg(long, default_value_t = 3)]
-        keep: u64,
+        /// Number of inactive, unpinned rollback generations to retain (defaults to /etc/freeside/straylightd.toml or 2)
+        #[arg(long)]
+        keep: Option<u64>,
         /// Only prune generations beyond --keep that are also older than this duration (e.g. 14d, 4w)
         #[arg(long, value_name = "DURATION")]
         older_than: Option<String>,
@@ -300,10 +318,13 @@ mod tests {
             Commands::Remove { .. }
         ));
         assert!(matches!(
-            Cli::try_parse_from(["straylight", "sync", "-n"])
+            Cli::try_parse_from(["straylight", "sync", "-n", "--name", "stable"])
                 .unwrap()
                 .command,
-            Commands::Sync { dry_run: true }
+            Commands::Sync {
+                dry_run: true,
+                name: Some(_)
+            }
         ));
         assert!(matches!(
             Cli::try_parse_from(["straylight", "restore"])
@@ -398,11 +419,50 @@ mod tests {
             }
         ));
         assert!(matches!(
+            Cli::try_parse_from(["straylight", "gen", "name", "2", "stable"])
+                .unwrap()
+                .command,
+            Commands::Gen {
+                command: GenCommands::Name {
+                    name: Some(_),
+                    clear: false,
+                    ..
+                }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["straylight", "gen", "name", "2", "--clear"])
+                .unwrap()
+                .command,
+            Commands::Gen {
+                command: GenCommands::Name {
+                    name: None,
+                    clear: true,
+                    ..
+                }
+            }
+        ));
+        assert!(Cli::try_parse_from(["straylight", "gen", "name", "2"]).is_err());
+        assert!(matches!(
             Cli::try_parse_from(["straylight", "gen", "rm", "1", "-n"])
                 .unwrap()
                 .command,
             Commands::Gen {
                 command: GenCommands::Remove { dry_run: true, .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["straylight", "gen", "prune"])
+                .unwrap()
+                .command,
+            Commands::Gen {
+                command: GenCommands::Prune {
+                    keep: None,
+                    older_than: None,
+                    cache: false,
+                    recover_only: false,
+                    dry_run: false,
+                }
             }
         ));
         assert!(matches!(
@@ -422,7 +482,7 @@ mod tests {
             .command,
             Commands::Gen {
                 command: GenCommands::Prune {
-                    keep: 2,
+                    keep: Some(2),
                     older_than: Some(_),
                     cache: true,
                     recover_only: true,

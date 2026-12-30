@@ -11,7 +11,7 @@ pub use framing::{
 };
 pub use types::{
     FileDrift, GenerationDiffResult, GenerationInfo, GenerationListResult, HelloInfo,
-    ListPackagesResult, ListedPackage, LocalImportResult, OrphanReport, PackageChange,
+    ListPackagesResult, ListedPackage, LocalImportResult, NameResult, OrphanReport, PackageChange,
     PackageDrift, PendingChanges, PinResult, ProgressEvent, PruneResult, RepoStatusInfo,
     RestoreResult, RollbackResult, SearchPackageHit, SearchPackagesResult, ShowPackageResult,
     StatusResult, SyncResult,

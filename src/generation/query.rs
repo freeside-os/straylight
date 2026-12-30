@@ -8,7 +8,7 @@ use crate::foundation::error::StraylightError;
 use crate::foundation::time::now_epoch_secs;
 use crate::foundation::validation::{validate_branch_name, validate_pkg_name, validate_tree_hash};
 use crate::generation::SyncEngine;
-use crate::generation::lifecycle::resolve_generation_selector;
+use crate::generation::lifecycle::resolve_generation_selector_with_names;
 use crate::generation::paths::SyncLock;
 use crate::generation::ports::SystemBackend;
 use crate::generation::state::{DesiredConfig, InstalledState, RepoCheckState};
@@ -528,9 +528,15 @@ impl<B: SystemBackend> SyncEngine<B> {
         let active_branch = booted_state.branch;
         let active_synced_at = non_empty_opt(&booted_state.synced_at);
         let active_package_count = booted_state.packages.len() as u64;
+        let gen_names = self.load_gen_names();
+        let active_label = gen_names.get(&active_subvolume).cloned();
+        let pending_label = pending_subvolume
+            .as_deref()
+            .and_then(|sv| gen_names.get(sv).cloned());
 
         Ok(StatusResult {
             active_subvolume,
+            active_label,
             active_tree: booted_state.tree,
             active_profile: booted_state.profile,
             desired_profile: desired.system.profile,
@@ -538,6 +544,7 @@ impl<B: SystemBackend> SyncEngine<B> {
             desired_apps: desired.packages.apps,
             drift_detected,
             pending_subvolume,
+            pending_label,
             pending_tree,
             pending_profile,
             reboot_required,
@@ -809,7 +816,8 @@ impl<B: SystemBackend> SyncEngine<B> {
                     .backend
                     .list_generations()
                     .map_err(StraylightError::TransactionFailed)?;
-                let gen_name = resolve_generation_selector(&gens, sel)?;
+                let names = self.load_gen_names();
+                let gen_name = resolve_generation_selector_with_names(&gens, &names, sel)?;
                 let is_running = gen_name == active;
                 let st = if is_running {
                     load_toml_or_default(&self.paths.state_toml)

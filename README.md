@@ -31,7 +31,7 @@ The library uses a domain-first layout:
 straylight status [--refresh] [--json]           # Show active/pending generation, repo check, and pending changes
 straylight add <pkg...>                          # Add package(s) to /etc/freeside/packages.toml
 straylight remove <pkg...>                       # Remove package(s) from /etc/freeside/packages.toml
-straylight sync [--dry-run]                      # Reconcile desired state with upstream repo tree
+straylight sync [--dry-run] [--name NAME]        # Reconcile desired state with upstream repo tree
 straylight restore [--check]                     # Verify installed package integrity and restore drifted packages
 straylight search <queries...> [--group G] [--refresh | --offline] [--json]
 straylight list [--explicit] [--local] [--upgradable] [--gen GEN] [--refresh | --offline] [--json]
@@ -39,8 +39,9 @@ straylight show <pkg> [-f|--files] [--gen GEN] [--refresh | --offline] [--json]
 straylight gen list [--json]                     # List generations with total/exclusive sizes, dates, and orphans
 straylight gen diff <from> [to] [--json]         # Diff packages between two generations (default to running)
 straylight gen rollback [gen]                    # Flip default boot target to previous or specified generation
-straylight gen pin|unpin <gen>                   # Protect/unprotect a generation from prune and remove
-straylight gen remove <gen...> [-n]              # Explicitly delete inactive, unpinned generation(s)
+straylight gen pin|unpin <gen>                   # Protect/unprotect a generation from prune
+straylight gen name <gen> <name|--clear>         # Assign or clear a human-readable generation name
+straylight gen remove <gen...> [-n]              # Explicitly delete inactive generation(s), including pinned ones
 straylight gen prune [--keep N] [--older-than DUR] [--cache] [--recover-only] [-n]
 ```
 

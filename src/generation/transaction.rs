@@ -1,5 +1,5 @@
 use crate::adapters::boot::{
-    find_uki_in_rootfs, format_loader_entry, read_base_cmdline, stage_uki_atomic,
+    find_uki_in_rootfs, format_loader_entry_with_label, read_base_cmdline, stage_uki_atomic,
 };
 use crate::adapters::btrfs::STAGING_SUBVOL_NAME;
 use crate::adapters::varlink::ProgressEvent;
@@ -30,6 +30,7 @@ pub struct GenerationTransaction {
     pub prev_gen: String,
     pub next_gen: String,
     pub target_entry_name: String,
+    pub label: Option<String>,
 }
 
 impl GenerationTransaction {
@@ -127,7 +128,12 @@ impl GenerationTransaction {
 
         if let Some(uki_fname) = &active_uki_name {
             let entry_path = paths.boot_entries_dir.join(&self.target_entry_name);
-            let entry_body = format_loader_entry(&self.next_gen, uki_fname, &base_cmdline);
+            let entry_body = format_loader_entry_with_label(
+                &self.next_gen,
+                uki_fname,
+                &base_cmdline,
+                self.label.as_deref(),
+            );
             write_atomic_bytes(&entry_path, entry_body.as_bytes())
                 .map_err(StraylightError::TransactionFailed)?;
         }

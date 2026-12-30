@@ -4,7 +4,9 @@ use crate::adapters::varlink::{ProgressEvent, SyncResult};
 use crate::foundation::atomic_fs::{check_disk_space, load_toml, write_toml_atomic};
 use crate::foundation::crypto::compute_sha256_of_file;
 use crate::foundation::error::StraylightError;
-use crate::foundation::validation::{is_root, validate_pkg_name, validate_tree_hash};
+use crate::foundation::validation::{
+    is_root, validate_generation_name, validate_pkg_name, validate_tree_hash,
+};
 use crate::generation::SyncEngine;
 use crate::generation::paths::SyncLock;
 use crate::generation::planner::{
@@ -102,6 +104,17 @@ impl<B: SystemBackend> SyncEngine<B> {
         dry_run: bool,
         add_pkgs: &[String],
         remove_pkgs: &[String],
+        on_progress: F,
+    ) -> Result<SyncResult, StraylightError> {
+        self.sync_with_options(dry_run, add_pkgs, remove_pkgs, None, on_progress)
+    }
+
+    pub fn sync_with_options<F: FnMut(ProgressEvent)>(
+        &mut self,
+        dry_run: bool,
+        add_pkgs: &[String],
+        remove_pkgs: &[String],
+        name: Option<&str>,
         mut on_progress: F,
     ) -> Result<SyncResult, StraylightError> {
         // Validate any requested package list changes up front
@@ -118,6 +131,21 @@ impl<B: SystemBackend> SyncEngine<B> {
             Some(lock)
         } else {
             None
+        };
+
+        let daemon_cfg = self.load_daemon_config()?;
+
+        let validated_name = match name {
+            Some(raw) => {
+                let clean = validate_generation_name(raw)?;
+                let live_gens = self
+                    .backend
+                    .list_generations()
+                    .map_err(StraylightError::TransactionFailed)?;
+                self.validate_unique_gen_name(&clean, None, &live_gens)?;
+                Some(clean)
+            }
+            None => None,
         };
 
         on_progress(ProgressEvent {
@@ -293,7 +321,9 @@ impl<B: SystemBackend> SyncEngine<B> {
         }
 
         if dry_run {
-            return Ok(plan.into_sync_result(None, false, true));
+            let mut res = plan.into_sync_result(None, false, true);
+            res.generation_name = validated_name;
+            return Ok(res);
         }
 
         // Preflight disk space check (at least 64 MiB free in cache)
@@ -342,6 +372,7 @@ impl<B: SystemBackend> SyncEngine<B> {
             prev_gen: base_subvol,
             next_gen: next_gen.clone(),
             target_entry_name,
+            label: validated_name.clone(),
         };
 
         let uki_updated = tx.execute(
@@ -425,7 +456,53 @@ impl<B: SystemBackend> SyncEngine<B> {
             },
         )?;
 
-        Ok(plan.into_sync_result(Some(next_gen), uki_updated, true))
+        if let Some(ref lbl) = validated_name {
+            let live_gens = self
+                .backend
+                .list_generations()
+                .map_err(StraylightError::TransactionFailed)?;
+            self.persist_gen_name(&next_gen, Some(lbl), &live_gens)?;
+        }
+
+        let auto_pruned = if daemon_cfg.prune.auto_prune {
+            on_progress(ProgressEvent {
+                phase: "prune".to_string(),
+                message: format!(
+                    "Auto-pruning old generations (keep {})",
+                    daemon_cfg.prune.keep
+                ),
+                current: None,
+                total: None,
+            });
+            match self.prune_unlocked(
+                daemon_cfg.prune.keep,
+                false,
+                false,
+                None,
+                daemon_cfg.prune.clean_cache,
+            ) {
+                Ok(pr)
+                    if !pr.removed_generations.is_empty()
+                        || !pr.removed_boot_entries.is_empty()
+                        || !pr.removed_ukis.is_empty()
+                        || pr.removed_cache_files > 0 =>
+                {
+                    Some(pr)
+                }
+                Ok(_) => None,
+                Err(e) => {
+                    eprintln!("straylightd: auto-prune after sync failed: {}", e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut res = plan.into_sync_result(Some(next_gen), uki_updated, true);
+        res.generation_name = validated_name;
+        res.auto_pruned = auto_pruned;
+        Ok(res)
     }
 }
 
@@ -625,6 +702,7 @@ mod tests {
         assert_eq!(res.updated, vec!["corepkg"]);
         assert_eq!(res.removed, vec!["freeside-installer"]);
         assert!(res.uki_updated);
+        assert!(res.auto_pruned.is_none());
         assert!(!paths.sync_state_wal.exists());
 
         let gen1_root = pool_dir.join(&expected_gen);
@@ -1266,5 +1344,207 @@ mod tests {
         let rs_after: RepoCheckState = load_toml(&paths.repo_state_toml).unwrap();
         assert_eq!(rs_after.last_checked_at, rs.last_checked_at);
         assert!(rs_after.last_error.is_some());
+    }
+
+    #[test]
+    fn test_sync_with_name_and_auto_prune() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let pool_dir = dir.join("pool");
+        let mut backend = MockBackend::new(pool_dir.clone(), "@rootfs_3_00000003");
+        for g in ["@rootfs_gen0", "@rootfs_1_00000001", "@rootfs_2_00000002"] {
+            fs::create_dir_all(pool_dir.join(g)).unwrap();
+        }
+        backend.generations = vec![
+            "@rootfs_gen0".to_string(),
+            "@rootfs_1_00000001".to_string(),
+            "@rootfs_2_00000002".to_string(),
+            "@rootfs_3_00000003".to_string(),
+        ];
+
+        let paths = make_test_paths(
+            &dir,
+            pool_dir.join("@rootfs_3_00000003/usr/lib/freeside/state.toml"),
+        );
+        fs::create_dir_all(&paths.boot_uki_dir).unwrap();
+        fs::create_dir_all(&paths.boot_entries_dir).unwrap();
+        fs::create_dir_all(&paths.cache_dir).unwrap();
+        let gen3_kernel_dir = pool_dir.join("@rootfs_3_00000003/usr/lib/kernel");
+        fs::create_dir_all(&gen3_kernel_dir).unwrap();
+        fs::write(gen3_kernel_dir.join("uki-7.1.3.efi"), b"mock-uki").unwrap();
+
+        let mut old_pkgs = BTreeMap::new();
+        old_pkgs.insert(
+            "core".to_string(),
+            InstalledPackage {
+                version: "1.0.0".to_string(),
+                sha256: "old".to_string(),
+            },
+        );
+        write_toml_atomic(
+            &paths.state_toml,
+            &InstalledState {
+                branch: "main".to_string(),
+                tree: "tree0000".to_string(),
+                profile: "core".to_string(),
+                synced_at: "100".to_string(),
+                desired_apps: vec![],
+                local_overrides: BTreeMap::new(),
+                packages: old_pkgs,
+            },
+        )
+        .unwrap();
+
+        let (tb_core, sha_core) =
+            build_pkg_tarball_bytes("core", "2.0.0", "usr/bin/core", b"core-v2");
+        let core_rel = format!("objects/tgz/{}.tar.gz", sha_core);
+        let mut profiles_map = BTreeMap::new();
+        profiles_map.insert(
+            "core".to_string(),
+            ProfileDef {
+                packages: vec!["core".to_string()],
+            },
+        );
+        let mut pkgs_map = BTreeMap::new();
+        pkgs_map.insert(
+            "core".to_string(),
+            RepoPackage {
+                version: "2.0.0".to_string(),
+                tarball: Some(core_rel.clone()),
+                sha256: sha_core,
+                size: Some(tb_core.len() as u64),
+                ..Default::default()
+            },
+        );
+        let mut tree_manifest = RepoTreeManifest {
+            tree: String::new(),
+            profiles: profiles_map,
+            packages: pkgs_map,
+        };
+        let tree_hash = compute_merkle_tree_hash(&tree_manifest);
+        tree_manifest.tree = tree_hash.clone();
+        let tree_toml = toml::to_string_pretty(&tree_manifest).unwrap();
+        let tree_sha = format!("{:x}", Sha256::digest(tree_toml.as_bytes()));
+        let head_toml = format!(
+            "branch = \"main\"\nupdated_at = \"2026-12-29T00:00:00Z\"\nlatest_tree = \"{}\"\ntree_sha256 = \"{}\"\n",
+            tree_hash, tree_sha
+        );
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/branches/main/head.toml".to_string(),
+            head_toml.into_bytes(),
+        );
+        routes.insert(format!("/trees/{}.toml", tree_hash), tree_toml.into_bytes());
+        routes.insert(format!("/{}", core_rel), tb_core);
+        let (repo_url, stop, handle) = spawn_mock_http(routes);
+
+        let mut repos_map = BTreeMap::new();
+        repos_map.insert(
+            "default".to_string(),
+            RepoEntry {
+                branch: "main".to_string(),
+                src_url: None,
+                bin_url: Some(repo_url),
+                binary_only: true,
+                public_key: None,
+                keys_dir: Some(dir.join("empty_keys").to_string_lossy().to_string()),
+                allow_unsigned: true,
+                allow_insecure_http: true,
+            },
+        );
+        write_toml_atomic(&paths.repos_toml, &ReposConfig { repos: repos_map }).unwrap();
+        write_toml_atomic(
+            &paths.packages_toml,
+            &DesiredConfig {
+                system: SystemConfig {
+                    profile: "core".to_string(),
+                    branch: Some("main".to_string()),
+                    tree: None,
+                    repo: None,
+                },
+                packages: DesiredPackages::default(),
+            },
+        )
+        .unwrap();
+
+        // Enable auto_prune with keep = 1 and pin gen0 so only gen1 is pruned
+        write_toml_atomic(
+            &paths.straylightd_toml,
+            &crate::generation::state::StraylightdConfig {
+                prune: crate::generation::state::PruneConfig {
+                    keep: 1,
+                    auto_prune: true,
+                    clean_cache: false,
+                },
+            },
+        )
+        .unwrap();
+
+        let mut engine = SyncEngine::new(paths.clone(), backend);
+        engine.set_generation_pinned("0", true).unwrap();
+
+        // Dry-run with --name propagates generation_name without writing generation-names.toml
+        let dry_named = engine
+            .sync_with_options(true, &[], &[], Some("stable"), |_| {})
+            .unwrap();
+        assert!(dry_named.changed);
+        assert_eq!(dry_named.generation_name.as_deref(), Some("stable"));
+        assert!(engine.load_gen_names().is_empty());
+
+        // Malformed straylightd.toml fails fast before mutating anything
+        fs::write(&paths.straylightd_toml, b"[prune\nbroken").unwrap();
+        let cfg_err = engine
+            .sync_with_options(false, &[], &[], None, |_| {})
+            .unwrap_err();
+        assert!(matches!(cfg_err, StraylightError::TransactionFailed(_)));
+
+        // Restore valid straylightd.toml with auto_prune = true, keep = 1
+        write_toml_atomic(
+            &paths.straylightd_toml,
+            &crate::generation::state::StraylightdConfig {
+                prune: crate::generation::state::PruneConfig {
+                    keep: 1,
+                    auto_prune: true,
+                    clean_cache: false,
+                },
+            },
+        )
+        .unwrap();
+
+        let res = engine
+            .sync_with_options(false, &[], &[], Some("stable"), |_| {})
+            .unwrap();
+        assert!(res.changed);
+        assert_eq!(res.generation_name.as_deref(), Some("stable"));
+        let new_gen = res.generation.clone().unwrap();
+        assert_eq!(
+            engine.load_gen_names().get(&new_gen).map(String::as_str),
+            Some("stable")
+        );
+
+        let short_hash: String = tree_hash.chars().take(8).collect();
+        let entry_txt = fs::read_to_string(
+            paths
+                .boot_entries_dir
+                .join(format!("freeside-4-{}.conf", short_hash)),
+        )
+        .unwrap();
+        assert!(entry_txt.contains("[stable]"));
+
+        // Auto-prune (keep = 1) should remove gen1 while keeping gen0 (pinned), gen2 (keep 1), gen3 (running), gen4 (default)
+        let pr = res.auto_pruned.expect("expected auto_pruned summary");
+        assert_eq!(pr.removed_generations, vec!["@rootfs_1_00000001"]);
+        assert!(pool_dir.join("@rootfs_gen0").exists());
+        assert!(pool_dir.join("@rootfs_2_00000002").exists());
+        assert!(!pool_dir.join("@rootfs_1_00000001").exists());
+
+        // Attempting another sync with the same name "stable" must fail up-front
+        let dup_err = engine
+            .sync_with_options(true, &[], &[], Some("stable"), |_| {})
+            .unwrap_err();
+        assert!(matches!(dup_err, StraylightError::InvalidInput(_)));
+
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
     }
 }

@@ -1,20 +1,25 @@
 use crate::adapters::boot::{
     find_unreferenced_ukis, gc_unreferenced_ukis_detailed, list_uki_sizes, scan_boot_entries,
+    update_loader_entry_title,
 };
 use crate::adapters::btrfs::parse_generation_number;
 use crate::adapters::varlink::{
-    GenerationDiffResult, GenerationInfo, GenerationListResult, OrphanReport, PackageChange,
-    PinResult, PruneResult, RollbackResult,
+    GenerationDiffResult, GenerationInfo, GenerationListResult, NameResult, OrphanReport,
+    PackageChange, PinResult, PruneResult, RollbackResult,
 };
 use crate::foundation::atomic_fs::{load_toml_or_default, write_toml_atomic};
 use crate::foundation::error::StraylightError;
+use crate::foundation::validation::validate_generation_name;
 use crate::generation::SyncEngine;
 use crate::generation::paths::SyncLock;
 use crate::generation::planner::{PrunePlanInputs, RemovePlanInputs, plan_prune, plan_remove};
 use crate::generation::ports::SystemBackend;
 use crate::generation::query::non_empty_opt;
 use crate::generation::recovery::{clean_tmp_files_in_dir, count_tmp_files_in_dir};
-use crate::generation::state::{DesiredConfig, InstalledState, PinnedGenerations, RepoCheckState};
+use crate::generation::state::{
+    DesiredConfig, GenerationNames, InstalledState, PinnedGenerations, RepoCheckState,
+    StraylightdConfig,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -73,6 +78,38 @@ pub fn resolve_generation_selector(
     }
 }
 
+pub fn resolve_generation_selector_with_names(
+    gens: &[String],
+    names: &BTreeMap<String, String>,
+    selector: &str,
+) -> Result<String, StraylightError> {
+    let sel = selector.trim();
+    if sel.is_empty() {
+        return Err(StraylightError::InvalidInput(
+            "Generation selector cannot be empty".to_string(),
+        ));
+    }
+    if gens.iter().any(|g| g == sel) {
+        return Ok(sel.to_string());
+    }
+    let live_set: HashSet<&str> = gens.iter().map(String::as_str).collect();
+    let label_matches: Vec<&String> = names
+        .iter()
+        .filter(|(g, lbl)| live_set.contains(g.as_str()) && lbl.as_str() == sel)
+        .map(|(g, _)| g)
+        .collect();
+    if label_matches.len() == 1 {
+        return Ok(label_matches[0].clone());
+    }
+    if label_matches.len() > 1 {
+        return Err(StraylightError::InvalidInput(format!(
+            "Ambiguous generation name '{}': matches {:?}",
+            sel, label_matches
+        )));
+    }
+    resolve_generation_selector(gens, sel)
+}
+
 fn collect_boot_entry_sizes(
     boot_entries_dir: &Path,
     boot_entries: &BTreeMap<String, (String, Option<String>)>,
@@ -87,6 +124,133 @@ fn collect_boot_entry_sizes(
 }
 
 impl<B: SystemBackend> SyncEngine<B> {
+    pub fn load_daemon_config(&self) -> Result<StraylightdConfig, StraylightError> {
+        load_toml_or_default(&self.paths.straylightd_toml)
+            .map_err(StraylightError::TransactionFailed)
+    }
+
+    pub(crate) fn load_gen_names(&self) -> BTreeMap<String, String> {
+        let names: GenerationNames =
+            load_toml_or_default(&self.paths.gen_names_toml).unwrap_or_default();
+        names.names
+    }
+
+    pub(crate) fn cleanup_removed_gen_metadata(&self, removed: &[String]) {
+        if removed.is_empty() {
+            return;
+        }
+        let removed_set: HashSet<&str> = removed.iter().map(String::as_str).collect();
+
+        let mut pinned_set = self.load_pinned_set();
+        let orig_pinned_len = pinned_set.len();
+        pinned_set.retain(|g| !removed_set.contains(g.as_str()));
+        if pinned_set.len() != orig_pinned_len
+            && let Err(e) = write_toml_atomic(
+                &self.paths.pinned_gens_toml,
+                &PinnedGenerations {
+                    generations: pinned_set.into_iter().collect(),
+                },
+            )
+        {
+            eprintln!(
+                "straylightd: failed to update {}: {}",
+                self.paths.pinned_gens_toml.display(),
+                e
+            );
+        }
+
+        let mut names = self.load_gen_names();
+        let orig_names_len = names.len();
+        names.retain(|g, _| !removed_set.contains(g.as_str()));
+        if names.len() != orig_names_len
+            && let Err(e) =
+                write_toml_atomic(&self.paths.gen_names_toml, &GenerationNames { names })
+        {
+            eprintln!(
+                "straylightd: failed to update {}: {}",
+                self.paths.gen_names_toml.display(),
+                e
+            );
+        }
+    }
+
+    pub(crate) fn validate_unique_gen_name(
+        &self,
+        label: &str,
+        exclude_gen: Option<&str>,
+        live_gens: &[String],
+    ) -> Result<(), StraylightError> {
+        let live_set: HashSet<&str> = live_gens.iter().map(String::as_str).collect();
+        let names = self.load_gen_names();
+        for (gen_name, existing_label) in names {
+            if Some(gen_name.as_str()) != exclude_gen
+                && live_set.contains(gen_name.as_str())
+                && existing_label == label
+            {
+                return Err(StraylightError::InvalidInput(format!(
+                    "Generation name '{}' is already used by {}",
+                    label, gen_name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn persist_gen_name(
+        &self,
+        gen_name: &str,
+        label: Option<&str>,
+        live_gens: &[String],
+    ) -> Result<(), StraylightError> {
+        let live_set: HashSet<&str> = live_gens.iter().map(String::as_str).collect();
+        let mut names = self.load_gen_names();
+        names.retain(|g, _| live_set.contains(g.as_str()));
+        match label {
+            Some(lbl) => {
+                names.insert(gen_name.to_string(), lbl.to_string());
+            }
+            None => {
+                names.remove(gen_name);
+            }
+        }
+        write_toml_atomic(&self.paths.gen_names_toml, &GenerationNames { names })
+            .map_err(StraylightError::TransactionFailed)
+    }
+
+    pub fn set_generation_name(
+        &self,
+        selector: &str,
+        raw_label: Option<&str>,
+    ) -> Result<NameResult, StraylightError> {
+        let _lock = SyncLock::acquire(&self.paths.lock_file)?;
+        let gens = self
+            .backend
+            .list_generations()
+            .map_err(StraylightError::TransactionFailed)?;
+        let names = self.load_gen_names();
+        let gen_name = resolve_generation_selector_with_names(&gens, &names, selector)?;
+
+        let label = match raw_label {
+            Some(raw) => {
+                let clean = validate_generation_name(raw)?;
+                self.validate_unique_gen_name(&clean, Some(&gen_name), &gens)?;
+                self.persist_gen_name(&gen_name, Some(&clean), &gens)?;
+                update_loader_entry_title(&self.paths.boot_entries_dir, &gen_name, Some(&clean))?;
+                Some(clean)
+            }
+            None => {
+                self.persist_gen_name(&gen_name, None, &gens)?;
+                update_loader_entry_title(&self.paths.boot_entries_dir, &gen_name, None)?;
+                None
+            }
+        };
+
+        Ok(NameResult {
+            generation: gen_name,
+            label,
+        })
+    }
+
     fn load_pinned_set(&self) -> BTreeSet<String> {
         let pinned: PinnedGenerations =
             load_toml_or_default(&self.paths.pinned_gens_toml).unwrap_or_default();
@@ -208,6 +372,7 @@ impl<B: SystemBackend> SyncEngine<B> {
             .inspect_pool()
             .map_err(StraylightError::TransactionFailed)?;
         let pinned = self.load_pinned_set();
+        let gen_names = self.load_gen_names();
         let boot_entries = scan_boot_entries(&self.paths.boot_entries_dir);
         let gen_set: HashSet<String> = pool.generations.iter().map(|g| g.name.clone()).collect();
         let orphans = self.detect_orphans(&gen_set, pool.has_staging);
@@ -259,7 +424,8 @@ impl<B: SystemBackend> SyncEngine<B> {
                 total_exclusive_bytes = total_exclusive_bytes.saturating_add(excl);
             }
             generations.push(GenerationInfo {
-                name: meta.name,
+                name: meta.name.clone(),
+                label: gen_names.get(&meta.name).cloned(),
                 number,
                 is_running,
                 is_default,
@@ -317,9 +483,10 @@ impl<B: SystemBackend> SyncEngine<B> {
             .backend
             .list_generations()
             .map_err(StraylightError::TransactionFailed)?;
-        let from_name = resolve_generation_selector(&gens, from_sel)?;
+        let names = self.load_gen_names();
+        let from_name = resolve_generation_selector_with_names(&gens, &names, from_sel)?;
         let to_name = match to_sel {
-            Some(sel) => resolve_generation_selector(&gens, sel)?,
+            Some(sel) => resolve_generation_selector_with_names(&gens, &names, sel)?,
             None => active.clone(),
         };
         let from_state = self.load_state_for_generation(&from_name, &active)?;
@@ -389,7 +556,8 @@ impl<B: SystemBackend> SyncEngine<B> {
             .backend
             .list_generations()
             .map_err(StraylightError::TransactionFailed)?;
-        let name = resolve_generation_selector(&gens, selector)?;
+        let names = self.load_gen_names();
+        let name = resolve_generation_selector_with_names(&gens, &names, selector)?;
         let mut set = self.load_pinned_set();
         if pinned {
             set.insert(name.clone());
@@ -429,8 +597,9 @@ impl<B: SystemBackend> SyncEngine<B> {
         gens.sort_by_key(|g| parse_generation_number(g).unwrap_or(0));
         gens.reverse();
 
+        let names = self.load_gen_names();
         let target = match selector {
-            Some(sel) => resolve_generation_selector(&gens, sel)?,
+            Some(sel) => resolve_generation_selector_with_names(&gens, &names, sel)?,
             None => {
                 let def_num = parse_generation_number(&previous_default).unwrap_or(0);
                 gens.iter()
@@ -481,6 +650,7 @@ impl<B: SystemBackend> SyncEngine<B> {
             .inspect_pool()
             .map_err(StraylightError::TransactionFailed)?;
         let pinned = self.load_pinned_set();
+        let gen_names = self.load_gen_names();
         let boot_entries = scan_boot_entries(&self.paths.boot_entries_dir);
         let boot_entry_sizes =
             collect_boot_entry_sizes(&self.paths.boot_entries_dir, &boot_entries);
@@ -491,6 +661,7 @@ impl<B: SystemBackend> SyncEngine<B> {
             active: &active,
             default_subvol: &default_subvol,
             pinned: &pinned,
+            names: &gen_names,
             selectors,
             boot_entries: &boot_entries,
             boot_entry_sizes: &boot_entry_sizes,
@@ -509,6 +680,7 @@ impl<B: SystemBackend> SyncEngine<B> {
                 .delete_generation(g)
                 .map_err(StraylightError::TransactionFailed)?;
         }
+        self.cleanup_removed_gen_metadata(&plan.generations_to_remove);
         for fname in &plan.entries_to_remove {
             let p = self.paths.boot_entries_dir.join(fname);
             if p.exists()
@@ -564,10 +736,36 @@ impl<B: SystemBackend> SyncEngine<B> {
         keep: usize,
         recover_only: bool,
     ) -> Result<PruneResult, StraylightError> {
-        self.prune_with_options(keep, recover_only, false, None, false)
+        self.prune_with_options(Some(keep), recover_only, false, None, false)
     }
 
     pub fn prune_with_options(
+        &mut self,
+        keep: Option<usize>,
+        recover_only: bool,
+        dry_run: bool,
+        older_than_secs: Option<u64>,
+        clean_cache: bool,
+    ) -> Result<PruneResult, StraylightError> {
+        let effective_keep = match keep {
+            Some(k) => k,
+            None => self.load_daemon_config()?.prune.keep,
+        };
+        let _lock = if !dry_run {
+            Some(SyncLock::acquire(&self.paths.lock_file)?)
+        } else {
+            None
+        };
+        self.prune_unlocked(
+            effective_keep,
+            recover_only,
+            dry_run,
+            older_than_secs,
+            clean_cache,
+        )
+    }
+
+    pub(crate) fn prune_unlocked(
         &mut self,
         keep: usize,
         recover_only: bool,
@@ -575,12 +773,6 @@ impl<B: SystemBackend> SyncEngine<B> {
         older_than_secs: Option<u64>,
         clean_cache: bool,
     ) -> Result<PruneResult, StraylightError> {
-        let _lock = if !dry_run {
-            Some(SyncLock::acquire(&self.paths.lock_file)?)
-        } else {
-            None
-        };
-
         let active = self
             .backend
             .active_subvolume()
@@ -648,6 +840,7 @@ impl<B: SystemBackend> SyncEngine<B> {
                 .map_err(StraylightError::TransactionFailed)?;
             removed_generations.push(g.clone());
         }
+        self.cleanup_removed_gen_metadata(&plan.generations_to_remove);
         for fname in plan
             .orphan_boot_entries
             .iter()
@@ -941,11 +1134,7 @@ mod tests {
         assert_eq!(diff.removed[0].name, "nano");
 
         engine.set_generation_pinned("0", true).unwrap();
-        assert!(
-            engine
-                .remove_generations(&["0".to_string()], false)
-                .is_err()
-        );
+        // Removing the running generation must fail
         assert!(
             engine
                 .remove_generations(&["2".to_string()], false)
@@ -953,7 +1142,7 @@ mod tests {
         );
 
         let dry = engine
-            .prune_with_options(0, false, true, Some(14 * 86_400), true)
+            .prune_with_options(Some(0), false, true, Some(14 * 86_400), true)
             .unwrap();
         assert!(dry.dry_run);
         assert!(
@@ -973,7 +1162,7 @@ mod tests {
         assert!(stale_tb.exists());
 
         let pruned = engine
-            .prune_with_options(0, false, false, Some(14 * 86_400), true)
+            .prune_with_options(Some(0), false, false, Some(14 * 86_400), true)
             .unwrap();
         assert!(!pool_dir.join(STAGING_SUBVOL_NAME).exists());
         assert!(
@@ -1006,5 +1195,165 @@ mod tests {
         assert_eq!(rb.generation, "@rootfs_1_deadbeef");
         assert_eq!(rb.previous_default, "@rootfs_2_cafebabe");
         assert!(rb.reboot_required);
+    }
+
+    #[test]
+    fn test_prune_default_keep_2_and_config_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let pool_dir = dir.join("pool");
+        let mut backend = MockBackend::new(pool_dir.clone(), "@rootfs_4_dddddddd");
+        for g in [
+            "@rootfs_gen0",
+            "@rootfs_1_aaaaaaaa",
+            "@rootfs_2_bbbbbbbb",
+            "@rootfs_3_cccccccc",
+        ] {
+            fs::create_dir_all(pool_dir.join(g)).unwrap();
+        }
+        backend.generations = vec![
+            "@rootfs_gen0".to_string(),
+            "@rootfs_1_aaaaaaaa".to_string(),
+            "@rootfs_2_bbbbbbbb".to_string(),
+            "@rootfs_3_cccccccc".to_string(),
+            "@rootfs_4_dddddddd".to_string(),
+        ];
+        let paths = make_test_paths(
+            &dir,
+            pool_dir.join("@rootfs_4_dddddddd/usr/lib/freeside/state.toml"),
+        );
+        fs::create_dir_all(&paths.boot_uki_dir).unwrap();
+        fs::create_dir_all(&paths.boot_entries_dir).unwrap();
+        fs::create_dir_all(&paths.cache_dir).unwrap();
+
+        let mut engine = SyncEngine::new(paths.clone(), backend);
+
+        // No straylightd.toml -> default keep = 2 (keeps gen3, gen2 + running gen4; removes gen1, gen0)
+        let dry_default = engine
+            .prune_with_options(None, false, true, None, false)
+            .unwrap();
+        assert_eq!(
+            dry_default.removed_generations,
+            vec!["@rootfs_1_aaaaaaaa".to_string(), "@rootfs_gen0".to_string(),]
+        );
+
+        // Configure keep = 1 in straylightd.toml
+        write_toml_atomic(
+            &paths.straylightd_toml,
+            &StraylightdConfig {
+                prune: crate::generation::state::PruneConfig {
+                    keep: 1,
+                    auto_prune: false,
+                    clean_cache: false,
+                },
+            },
+        )
+        .unwrap();
+        let dry_cfg = engine
+            .prune_with_options(None, false, true, None, false)
+            .unwrap();
+        assert_eq!(
+            dry_cfg.removed_generations,
+            vec![
+                "@rootfs_2_bbbbbbbb".to_string(),
+                "@rootfs_1_aaaaaaaa".to_string(),
+                "@rootfs_gen0".to_string(),
+            ]
+        );
+
+        // Explicit keep = 3 overrides config
+        let dry_override = engine
+            .prune_with_options(Some(3), false, true, None, false)
+            .unwrap();
+        assert_eq!(
+            dry_override.removed_generations,
+            vec!["@rootfs_gen0".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_generation_naming_uniqueness_boot_entry_and_remove_pinned_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let pool_dir = dir.join("pool");
+        let mut backend = MockBackend::new(pool_dir.clone(), "@rootfs_2_bbbbbbbb");
+        for g in ["@rootfs_gen0", "@rootfs_1_aaaaaaaa"] {
+            fs::create_dir_all(pool_dir.join(g)).unwrap();
+        }
+        backend.generations = vec![
+            "@rootfs_gen0".to_string(),
+            "@rootfs_1_aaaaaaaa".to_string(),
+            "@rootfs_2_bbbbbbbb".to_string(),
+        ];
+        let paths = make_test_paths(
+            &dir,
+            pool_dir.join("@rootfs_2_bbbbbbbb/usr/lib/freeside/state.toml"),
+        );
+        fs::create_dir_all(&paths.boot_uki_dir).unwrap();
+        fs::create_dir_all(&paths.boot_entries_dir).unwrap();
+        fs::create_dir_all(&paths.cache_dir).unwrap();
+        fs::write(
+            paths.boot_entries_dir.join("freeside-1-aaaaaaaa.conf"),
+            format_loader_entry(
+                "@rootfs_1_aaaaaaaa",
+                "uki-7.1.3.efi",
+                DEFAULT_KERNEL_CMDLINE,
+            ),
+        )
+        .unwrap();
+
+        let mut engine = SyncEngine::new(paths.clone(), backend);
+
+        let named = engine.set_generation_name("1", Some("stable")).unwrap();
+        assert_eq!(named.generation, "@rootfs_1_aaaaaaaa");
+        assert_eq!(named.label.as_deref(), Some("stable"));
+
+        let entry_txt =
+            fs::read_to_string(paths.boot_entries_dir.join("freeside-1-aaaaaaaa.conf")).unwrap();
+        assert!(
+            entry_txt.starts_with("title      Freeside OS (Generation 1 - aaaaaaaa) [stable]\n")
+        );
+
+        // Duplicate name on another live generation must fail
+        let dup = engine.set_generation_name("0", Some("stable")).unwrap_err();
+        assert!(matches!(dup, StraylightError::InvalidInput(_)));
+
+        // Re-naming the same generation to the same name is allowed (idempotent)
+        engine
+            .set_generation_name("stable", Some("stable"))
+            .unwrap();
+
+        // Pin gen1, verify list_generations shows label, then explicitly remove it by name
+        engine.set_generation_pinned("stable", true).unwrap();
+        let list = engine.list_generations().unwrap();
+        let gen1 = list
+            .generations
+            .iter()
+            .find(|g| g.name == "@rootfs_1_aaaaaaaa")
+            .unwrap();
+        assert_eq!(gen1.label.as_deref(), Some("stable"));
+        assert!(gen1.is_pinned);
+
+        let rm = engine
+            .remove_generations(&["stable".to_string()], false)
+            .unwrap();
+        assert_eq!(rm.removed_generations, vec!["@rootfs_1_aaaaaaaa"]);
+        assert!(!pool_dir.join("@rootfs_1_aaaaaaaa").exists());
+        assert!(engine.load_pinned_set().is_empty());
+        assert!(engine.load_gen_names().is_empty());
+
+        // Clear name on gen2
+        engine.set_generation_name("2", Some("current")).unwrap();
+        let cleared = engine.set_generation_name("current", None).unwrap();
+        assert_eq!(cleared.label, None);
+        assert!(engine.load_gen_names().is_empty());
+
+        // Pruning a named generation removes its entry from generation-names.toml
+        engine.set_generation_name("0", Some("old-base")).unwrap();
+        let pruned = engine
+            .prune_with_options(Some(0), false, false, None, false)
+            .unwrap();
+        assert_eq!(pruned.removed_generations, vec!["@rootfs_gen0"]);
+        assert!(engine.load_gen_names().is_empty());
     }
 }

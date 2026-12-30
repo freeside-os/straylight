@@ -449,6 +449,7 @@ impl<B: SystemBackend> SyncEngine<B> {
             prev_gen: base_subvol,
             next_gen: next_gen.clone(),
             target_entry_name,
+            label: None,
         };
 
         let mut restored: Vec<String> = Vec::new();

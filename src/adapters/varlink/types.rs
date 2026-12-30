@@ -121,6 +121,10 @@ pub struct SyncResult {
     pub download_packages: u64,
     #[serde(default)]
     pub cached_packages: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_pruned: Option<PruneResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -155,6 +159,8 @@ pub struct RestoreResult {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct StatusResult {
     pub active_subvolume: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_label: Option<String>,
     pub active_tree: String,
     pub active_profile: String,
     pub desired_profile: String,
@@ -163,6 +169,8 @@ pub struct StatusResult {
     pub drift_detected: bool,
     #[serde(default)]
     pub pending_subvolume: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_label: Option<String>,
     #[serde(default)]
     pub pending_tree: Option<String>,
     #[serde(default)]
@@ -218,6 +226,8 @@ pub struct PruneResult {
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 pub struct GenerationInfo {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub number: u64,
     #[serde(default)]
     pub is_running: bool,
@@ -317,6 +327,13 @@ pub struct RollbackResult {
 pub struct PinResult {
     pub generation: String,
     pub pinned: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct NameResult {
+    pub generation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

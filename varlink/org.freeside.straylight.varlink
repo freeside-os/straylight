@@ -66,11 +66,14 @@ type SyncResult (
     removed_details: []PackageChange,
     download_bytes: int,
     download_packages: int,
-    cached_packages: int
+    cached_packages: int,
+    generation_name: ?string,
+    auto_pruned: ?PruneResult
 )
 
 type StatusResult (
     active_subvolume: string,
+    active_label: ?string,
     active_tree: string,
     active_profile: string,
     desired_profile: string,
@@ -78,6 +81,7 @@ type StatusResult (
     desired_apps: []string,
     drift_detected: bool,
     pending_subvolume: ?string,
+    pending_label: ?string,
     pending_tree: ?string,
     pending_profile: ?string,
     reboot_required: bool,
@@ -104,6 +108,7 @@ type LocalImportResult (
 
 type GenerationInfo (
     name: string,
+    label: ?string,
     number: int,
     is_running: bool,
     is_default: bool,
@@ -158,6 +163,11 @@ type RollbackResult (
 type PinResult (
     generation: string,
     pinned: bool
+)
+
+type NameResult (
+    generation: string,
+    label: ?string
 )
 
 type PruneResult (
@@ -275,12 +285,13 @@ method Hello(client_name: string, client_version: string, protocol_version: int)
 method Status(refresh: ?bool) -> (status: StatusResult)
 method AddPackages(packages: []string) -> (apps: []string)
 method RemovePackages(packages: []string) -> (apps: []string)
-method Sync(dry_run: ?bool, add_packages: ?[]string, remove_packages: ?[]string) -> (event: ?ProgressEvent, result: ?SyncResult)
+method Sync(dry_run: ?bool, add_packages: ?[]string, remove_packages: ?[]string, name: ?string) -> (event: ?ProgressEvent, result: ?SyncResult)
 method Restore(check: ?bool) -> (event: ?ProgressEvent, result: ?RestoreResult)
 method Prune(keep: ?int, recover_only: ?bool, dry_run: ?bool, older_than_secs: ?int, clean_cache: ?bool) -> (removed_generations: []string, freed_bytes: int, dry_run: bool, generations_freed_bytes: int, boot_freed_bytes: int, cache_freed_bytes: int, removed_boot_entries: []string, removed_ukis: []string, removed_cache_files: int)
 method ListGenerations() -> (result: GenerationListResult)
 method DiffGenerations(from: string, to: ?string) -> (diff: GenerationDiffResult)
 method PinGeneration(generation: string, pinned: bool) -> (result: PinResult)
+method NameGeneration(generation: string, name: ?string) -> (result: NameResult)
 method RemoveGenerations(generations: []string, dry_run: ?bool) -> (result: PruneResult)
 method RollbackGeneration(generation: ?string) -> (result: RollbackResult)
 method ImportLocalPackage(filename: string) -> (imported: LocalImportResult)
